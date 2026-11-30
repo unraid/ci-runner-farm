@@ -820,7 +820,8 @@ check, and it is never written to flash.
 The farm writes one line per timed operation to `timing.log` in its runtime
 directory (`/var/local/emhttp/ci-runner-farm`). Timed operations are fleet
 lock uses, recycles, runner starts, autoscale and lifecycle checks, and
-batches of runner exits. Each line is `key=value` fields:
+batches of runner exits. It also records the growth gate's decisions. Each line
+is `key=value` fields:
 
 ```text
 ts=1767225600.123 op=recycle subject=ci-runner-build-3 rc=0 total_ms=9810 checks_ms=40 inventory_ms=1200 ...
@@ -834,7 +835,34 @@ replacement, so add the repeats. `op=lock` lines give the wait for the fleet
 lock, the time it was held (`hold_ms`), and the time the holder gave it back
 in between, for example in a pause between replacements (`released_ms`, not
 part of `hold_ms`). `rc=busy` marks a check that skipped because the lock was
-taken. The file stays under 4 MiB: when it grows past that, its older half is
+taken. On every other line above, `rc` is the operation's exit status.
+
+`op=gate` lines record each decision of the growth gate on a start above the
+pool minimum. They have no `total_ms`, and their `rc` is the reason instead of
+a number:
+
+```text
+ts=1767225620.789 op=gate subject=ci-runner-build-10 rc=withheld:cpu cpu=84
+```
+
+| `rc` | Meaning |
+| --- | --- |
+| `admitted` | The gate allowed the start. |
+| `withheld:cpu` | Host CPU was above the ceiling. |
+| `withheld:cpu-block` | The CPU block the runner would get was busy. |
+| `withheld:memory`, `withheld:memory-pressure` | Not enough free memory, or memory pressure. |
+| `withheld:metrics`, `withheld:settings` | Host metrics could not be read, or a setting is invalid. |
+| `paced:count` | This check had already admitted its limit of starts. |
+| `paced:block` | This check had already admitted a start on a measured CPU block. |
+
+`cpu` is the host CPU percent the decision used, or `-` when there was none. The
+subject has any character outside letters, digits, `.`, `_` and `-` replaced by
+`_`. Starts that are not gated, and checks that never reach the gate (for
+example a slot not yet confirmed as exited), write no line. A slot that stays
+held writes a line on each check that asks the gate about it, so on a busy farm
+these lines make the file reach its limit sooner and it covers a shorter time.
+
+The file stays under 4 MiB: when it grows past that, its older half is
 dropped. It is never written to flash. Timing never changes what an
 operation does or returns.
 

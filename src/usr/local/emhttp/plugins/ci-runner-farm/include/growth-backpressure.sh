@@ -219,6 +219,7 @@ growth_cores() { printf '%d.%02d' "$(( $1 / 1000 ))" "$(( $1 % 1000 / 10 ))"; }
 # Record a decision and log it when its state differs from the previous one.
 # The pool's latest decision in this tick feeds the published growth state.
 growth_gate_record() {
+  GROWTH_GATE_REASON="$1"   # for the timing line (growth_gate_admit)
   local key="$1" target="$2" detail="$3" pool="${4:-}" file="$RUNDIR/growth-gate.state" previous=""
   [ -z "$pool" ] || GROWTH_POOL_DECISION["$pool"]="$key"
   if [ -f "$file" ]; then IFS='|' read -r previous _ < "$file" 2>/dev/null || true; fi
@@ -230,7 +231,28 @@ growth_gate_record() {
 # Return 0 when the farm may start slot <idx> of <pool> now. Starts that are
 # not growth (gate off, AUTOSCALE off, or idx at or below the floor) always
 # pass. <label> names the slot in the log.
+# Each decision on a gated start (admitted, withheld, or paced) also appends one
+# "op=gate" line to timing.log (phase-timing.sh). The line is written after the
+# decision and never changes it.
 growth_gate_admit() {
+  local GROWTH_GATE_REASON="" rc=0
+  growth_gate_evaluate "$@" || rc=$?
+  growth_gate_timing "${3:-slot $2}" "$GROWTH_GATE_REASON"
+  return "$rc"
+}
+
+# Append the timing line of one decision: op=gate subject=<slot> rc=<reason>
+# cpu=<host CPU percent the decision used, or ->. A start that is not gated has
+# no reason and writes nothing. A failed write never reaches the caller.
+growth_gate_timing() {
+  local subject="$1" reason="$2" cpu="${GROWTH_CPU_PCT:-}"
+  [ -n "$reason" ] || return 0
+  subject="${subject//[^A-Za-z0-9._-]/_}"
+  growth_uint "$cpu" || cpu=-
+  crf_timing_write "op=gate subject=${subject:--} rc=$reason cpu=$cpu" >/dev/null 2>&1 || true
+}
+
+growth_gate_evaluate() {
   local pool="$1" idx="$2" label="${3:-slot $2}" floor ceiling reserve runner need avail cpu metrics numbers
   local cpus choice block block_use measured block_limit block_word block_cpus
   growth_gate_enabled || return 0
@@ -238,7 +260,7 @@ growth_gate_admit() {
   growth_uint "$floor" || floor=0
   [ "$idx" -le "$floor" ] && return 0
   # Pacing within one tick is not a state change and is not logged.
-  [ "$GROWTH_ADMITTED" -lt "$GROWTH_STARTS_PER_TICK" ] || return 1
+  [ "$GROWTH_ADMITTED" -lt "$GROWTH_STARTS_PER_TICK" ] || { GROWTH_GATE_REASON=paced:count; return 1; }
   ceiling="${GROWTH_CPU_CEILING:-}"
   if ! growth_uint "$ceiling" || [ "$ceiling" -lt 1 ] || [ "$ceiling" -gt 100 ] \
     || ! reserve="$(growth_size_bytes "${GROWTH_MEMORY_RESERVE:-}")" \
@@ -286,7 +308,7 @@ growth_gate_admit() {
     # A start admitted on a measured block is not visible to the next preview
     # until its container exists, so admit one such start per tick. Later
     # starts in the tick wait quietly, like pacing.
-    [ "$GROWTH_BLOCK_ADMITTED" != true ] || return 1
+    [ "$GROWTH_BLOCK_ADMITTED" != true ] || { GROWTH_GATE_REASON=paced:block; return 1; }
     # Starts within a tick only add load, so a busy verdict holds for the tick.
     case " $GROWTH_BLOCK_BUSY " in
       *" $cpus "*)
