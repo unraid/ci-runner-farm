@@ -138,51 +138,68 @@ lifecycle_tick
 # process held fleet.lock while the step ran. The lock is a real flock here.
 steps="$tmp/steps"
 lock="$CRF_RUNDIR/fleet.lock"
+holder="$tmp/rival"
 unset -f flock sleep
 NATIVE_STATE='exited|false|false|false|0'
 cmd_recycle() { :; }
-holder="$tmp/rival"
 step() { if [ -e "$holder" ]; then printf '%s:other ' "$1" >> "$steps"; else printf '%s ' "$1" >> "$steps"; fi; }
 crf_storage_pressure_cleanup() { step pressure; }
 crf_retired_slot_cleanup() { step retired; }
 crf_reap_staged_stores() { step staged; }
 crf_runner_image_prune() { step prune; }
 replenish_fixed_github_capacity() { step replenish; }
-provider_call() { step candidates 2>/dev/null; printf 'ci-runner-1\nci-runner-2\n'; }
 lifecycle_replace() { step "replace-$1"; [ ! -e "$tmp/replace-fails" ]; }
-heal_corrupt_layers() { step heal; }
+heal_corrupt_layers() { step heal; [ ! -e "$tmp/heal-fails" ]; }
 github_reap_stale_registrations() { step reap; }
 before='pressure retired staged prune replenish candidates replace-ci-runner-1'
 whole="$before replace-ci-runner-2 heal reap "
-# locked_tick [pause]: one tick that holds the lock as the daemon does.
+# The tick holds the lock, as the daemon's tick does.
 locked_tick() { ( flock 8; lifecycle_tick ) 8>"$lock"; }
-reset_tick() {
-  : > "$steps"; rm -f "$holder" "$tmp/replace-fails" "$tmp/reload-fails" "$tmp/refuse-starts"
-  reload_locked_snapshot() { [ ! -e "$tmp/reload-fails" ]; }
-  runner_starts_allowed() { [ ! -e "$tmp/refuse-starts" ]; }
-  LIFECYCLE_YIELD=0
+# The pause between slots: another process takes the lock and keeps it for a
+# second, so the tick cannot take it back.
+rival_pause() {
+  ( exec 8>"$lock"; flock 8; : > "$holder"; command sleep 1; rm -f "$holder" ) &
+  until [ -e "$holder" ]; do command sleep 0.01; done
 }
-# With the lock kept, the tick runs the same steps in the same order as before.
+reset_tick() {
+  while [ -e "$holder" ]; do command sleep 0.05; done
+  : > "$steps"; rm -f "$tmp/replace-fails" "$tmp/heal-fails"
+  provider_call() { step candidates; printf 'ci-runner-1\nci-runner-2\n'; }
+  reload_locked_snapshot() { :; }
+  runner_starts_allowed() { :; }
+  sleep() { :; }
+}
+# With the lock kept, the tick runs the same steps in the same order as before,
+# also when a replacement fails or heal fails.
 reset_tick
 locked_tick || fail 'a whole tick failed'
 [ "$(cat "$steps")" = "$whole" ] || fail "a tick that keeps the lock changed its steps: $(cat "$steps")"
+reset_tick; touch "$tmp/replace-fails"
+if locked_tick 2>/dev/null; then fail 'a failed replacement reported success'; fi
+[ "$(cat "$steps")" = "$whole" ] || fail "a failed replacement changed the steps: $(cat "$steps")"
+reset_tick; touch "$tmp/heal-fails"
+locked_tick 2>/dev/null || fail 'a failed heal failed the tick'
+[ "$(cat "$steps")" = "$whole" ] || fail "a failed heal changed the steps: $(cat "$steps")"
+# No candidates: heal and reap still run.
+reset_tick
+provider_call() { step candidates; }
+locked_tick || fail 'a tick with no candidates failed'
+[ "$(cat "$steps")" = 'pressure retired staged prune replenish candidates heal reap ' ] \
+  || fail "a tick with no candidates changed its steps: $(cat "$steps")"
+# One slot never pauses, so a tick with one candidate always runs to its end.
+reset_tick
+provider_call() { step candidates; printf 'ci-runner-1\n'; }
+locked_tick || fail 'a one-slot tick failed'
+[ "$(cat "$steps")" = "$before heal reap " ] || fail "a one-slot tick changed its steps: $(cat "$steps")"
 # Someone else takes the lock in the pause: the tick ends. No heal, no reap and
 # no other step runs while that process holds the lock.
-reset_tick
-LIFECYCLE_YIELD=0.6
-( until [ -s "$steps" ] && grep -q 'replace-ci-runner-1' "$steps"; do command sleep 0.02; done
-  exec 8>"$lock"; flock -w 5 8; : > "$holder"; command sleep 1.5; rm -f "$holder" ) &
-rival=$!
+reset_tick; sleep() { rival_pause; }
 locked_tick || fail 'a tick that lost the lock failed'
-wait "$rival"
 [ "$(cat "$steps")" = "$before " ] || fail "the tick went on after it lost the lock: $(cat "$steps")"
 # A failed replacement before the loss is still reported.
-reset_tick; LIFECYCLE_YIELD=0.6; touch "$tmp/replace-fails"
-( until grep -q 'replace-ci-runner-1' "$steps"; do command sleep 0.02; done
-  exec 8>"$lock"; flock -w 5 8; : > "$holder"; command sleep 1; rm -f "$holder" ) &
-rival=$!
+reset_tick; sleep() { rival_pause; }; touch "$tmp/replace-fails"
 if locked_tick 2>/dev/null; then fail 'a lost lock hid a failed replacement'; fi
-wait "$rival"
+[ "$(cat "$steps")" = "$before " ] || fail "the tick went on after it lost the lock: $(cat "$steps")"
 # Settings that cannot be reloaded, or refused starts, end the tick as well.
 reset_tick
 reload_locked_snapshot() { return 1; }
@@ -192,9 +209,5 @@ reset_tick
 runner_starts_allowed() { [ "$(grep -c 'replace-ci-runner-1' "$steps" || true)" = 0 ]; }
 locked_tick || fail 'refused starts in the pause reported failure'
 [ "$(cat "$steps")" = "$before " ] || fail "the tick went on after starts were refused: $(cat "$steps")"
-# One slot never pauses, so a tick with one candidate always runs to its end.
-reset_tick
-provider_call() { step candidates; printf 'ci-runner-1\n'; }
-locked_tick || fail 'a one-slot tick failed'
-[ "$(cat "$steps")" = "$before heal reap " ] || fail "a one-slot tick changed its steps: $(cat "$steps")"
+reset_tick; unset -f sleep
 echo 'lifecycle-enforcement: OK — positively exited immutable owners only'

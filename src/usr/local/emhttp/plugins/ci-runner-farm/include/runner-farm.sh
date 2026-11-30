@@ -1650,7 +1650,7 @@ lifecycle_tick_steps() {
     # settings may be unknown, or starts may be refused. The steps after this
     # loop need the lock too, so they wait for the next tick with the rest.
     if [ "$yield" = true ]; then
-      lifecycle_yield || { crf_timing_mark yield; return "$failed"; }
+      lifecycle_yield || return "$failed"
       crf_timing_mark yield
     fi
     yield=true
