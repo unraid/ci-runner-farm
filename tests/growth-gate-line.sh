@@ -121,15 +121,17 @@ pool_refusal() {
   runner_pool() { return 1; }
   growth_gate_admit_slot ci-runner-alpha-3 3 || status=$?
   unset -f runner_pool
-  printf 'status=%s rc=%s state=%s decisions=%s\n' "$status" "$rc" \
-    "$(cat "$RUNDIR/growth-gate.state" 2>/dev/null)" "${!GROWTH_POOL_DECISION[*]}"
+  printf 'status=%s rc=%s state=%s decisions=%s gate=%s|%s|%s|%s|%s|%s|%s|%s/%s\n' "$status" "$rc" \
+    "$(cat "$RUNDIR/growth-gate.state" 2>/dev/null)" "${!GROWTH_POOL_DECISION[*]}" \
+    "$GROWTH_SAMPLED" "$GROWTH_ADMITTED" "$GROWTH_DEDUCTED" "$GROWTH_BLOCK_ADMITTED" "$GROWTH_BLOCK_BUSY" \
+    "$GROWTH_CPU_PCT" "$GROWTH_MEM_AVAIL" "${GROWTH_MEM_PSI_SOME:-}" "${GROWTH_MEM_PSI_FULL:-}"
 }
 rm -f "$T"
 pool_on="$( (pool_refusal) 2>&1 )"
 [ "$(cut -d' ' -f2- "$T")" = 'op=gate subject=ci-runner-alpha-3 rc=1 reason=withheld:pool cpu=-' ] || fail "pool line: $(cat "$T")"
 pool_off="$( (growth_gate_timing() { :; }; pool_refusal) 2>&1 )"
 [ "$pool_on" = "$pool_off" ] || fail "the pool line changed the refusal: $(diff <(printf '%s\n' "$pool_off") <(printf '%s\n' "$pool_on") || true)"
-[ "$pool_off" = $'[ci-runner-farm] ERROR: growth backpressure: could not read the pool of ci-runner-alpha-3\nstatus=1 rc=7 state= decisions=' ] \
+[ "$pool_off" = $'[ci-runner-farm] ERROR: growth backpressure: could not read the pool of ci-runner-alpha-3\nstatus=1 rc=7 state= decisions= gate=false|0|0|false||||/' ] \
   || fail "pool refusal: $pool_off"
 rm -f "$T"; growth_gate_reset
 if ( growth_gate_evaluate() { return 1; }; growth_gate_admit alpha 3 ci-runner-alpha-3 ); then fail 'a refusal became an admission'; fi
