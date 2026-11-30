@@ -603,7 +603,8 @@ runner_pool() {
 growth_gate_admit_slot() {
   local pool
   growth_gate_enabled || return 0
-  pool="$(runner_pool "$1")" || { err "growth backpressure: could not read the pool of $1"; return 1; }
+  pool="$(runner_pool "$1")" \
+    || { err "growth backpressure: could not read the pool of $1"; growth_gate_timing "$1" 1 withheld:pool; return 1; }
   growth_gate_admit "$pool" "$2" "$1"
 }
 

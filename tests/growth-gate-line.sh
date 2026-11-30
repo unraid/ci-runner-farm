@@ -34,7 +34,9 @@ crf_cpu_pinning_whole_cores_enabled() { return 1; }
 # <gate> is the function under test.
 scenario() {
   local gate="$1"
-  ask() { local rc=0; "$gate" "$@" || rc=$?; printf 'rc=%s %s|%s|%s|%s\n' "$rc" "$GROWTH_ADMITTED" "$GROWTH_DEDUCTED" "$GROWTH_BLOCK_ADMITTED" "$GROWTH_BLOCK_BUSY"; }
+  ask() { local rc=0; "$gate" "$@" || rc=$?; printf 'rc=%s %s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$rc" "$GROWTH_ADMITTED" "$GROWTH_DEDUCTED" \
+    "$GROWTH_BLOCK_ADMITTED" "$GROWTH_BLOCK_BUSY" "$GROWTH_SAMPLED" "$GROWTH_CPU_PCT" "$GROWTH_MEM_AVAIL" "${GROWTH_POOL_DECISION[$1]:-}" \
+    "$(cut -d'|' -f1,3 "$RUNDIR/growth-gate.state" 2>/dev/null)" "$(cut -d' ' -f2- "$RUNDIR/growth-cpu.sample" 2>/dev/null)"; }
   rm -f "$RUNDIR/growth-gate.state"
   set_host 50 80; ask alpha 3 ci-runner-alpha-3      # admitted
   ask alpha 4 ci-runner-alpha-4                       # admitted
@@ -81,27 +83,40 @@ rm -f "$T"; mkdir "$T"
 dir="$(run growth_gate_admit)"
 [ "$dir" = "$off" ] || fail 'an unwritable file changed a decision or the output'
 rmdir "$T"
-# A decision made inside a timed operation adds no time to the caller's phases.
-outer() { local _tm_start _tm_last _tm_parts; crf_timing_begin; growth_gate_admit alpha 3 ci-runner-alpha-3 >/dev/null || true; crf_timing_mark only; crf_timing_end outer - 0; }
-set_host 10 80; outer
-grep -qE '^ts=[0-9]+\.[0-9]{3} op=outer subject=- rc=0 total_ms=[0-9]+ only_ms=[0-9]+$' "$T" || fail 'the line disturbed the caller'\''s timing'
+# Inside a timed operation the line keeps the caller's phases and variables.
+outer() {
+  local _tm_start _tm_last _tm_parts rc=7
+  crf_timing_begin; crf_timing_mark before
+  growth_gate_admit alpha 3 ci-runner-alpha-3 >/dev/null || fail 'an admitted start was refused'
+  crf_timing_mark after; crf_timing_end outer - "$rc"
+}
+set_host 10 80; GROWTH_GATE_REASON=mine; outer
+grep -qE '^ts=[0-9]+\.[0-9]{3} op=outer subject=- rc=7 total_ms=[0-9]+ before_ms=[0-9]+ after_ms=[0-9]+$' "$T" || fail "the line disturbed the caller's timing: $(cat "$T")"
+[ "$GROWTH_GATE_REASON" = mine ] || fail 'the gate leaked its reason'
 
 # One line per gated decision, in order, with the gate's own reason.
-reasons="$(sed -E 's/^ts=[0-9]+\.[0-9]{3} op=gate subject=[A-Za-z0-9._-]+ rc=([a-z:-]+) cpu=([0-9]+|-)$/\1/' "$tmp/lines" | tr '\n' ' ')"
-want='admitted admitted paced:count withheld:cpu withheld:memory withheld:memory-pressure withheld:settings withheld:metrics admitted paced:block withheld:cpu-block withheld:cpu-block admitted admitted '
-[ "$reasons" = "$want" ] || fail "reasons: got '$reasons' want '$want'"
-# The same number of lines as decisions that the gate could refuse: a start at
-# or below the floor writes none.
-[ "$(grep -c '^ts=.* op=gate ' "$tmp/lines")" = "$(wc -l < "$tmp/lines" | tr -d ' ')" ] || fail 'a line has the wrong shape'
+seen="$(awk '{ split($4, r, "="); split($5, w, "="); split($6, c, "="); printf "%s:%s:%s ", r[2], w[2], c[2] }' "$tmp/lines")"
+want='0:admitted:50 0:admitted:50 1:paced:count:50 1:withheld:cpu:95 1:withheld:memory:10 1:withheld:memory-pressure:10 1:withheld:settings:- 1:withheld:metrics:- 0:admitted:10 1:paced:block:10 1:withheld:cpu-block:10 1:withheld:cpu-block:10 0:admitted:10 0:admitted:10 '
+[ "$seen" = "$want" ] || fail "lines: got '$seen' want '$want'"
+[ -z "$(grep -vE '^ts=[0-9]+\.[0-9]{3} op=gate subject=[A-Za-z0-9._-]+ rc=[01] reason=[a-z:-]+ cpu=([0-9]+|-)$' "$tmp/lines")" ] || fail 'a line has the wrong shape'
+# A start at or below the floor is not gated and writes none.
 grep -q 'subject=ci-runner-alpha-2 ' "$tmp/lines" && fail 'a start that is not gated wrote a line'
 # A label with a space is one field, so the line stays key=value.
-grep -qE '^ts=[^ ]+ op=gate subject=runner_3 rc=admitted cpu=10$' "$tmp/lines" || fail "the label was not made safe: $(tail -1 "$tmp/lines")"
-[ "$(awk '{ print NF }' "$tmp/lines" | sort -u)" = 5 ] || fail 'a line does not have five fields'
+grep -qE '^ts=[^ ]+ op=gate subject=runner_3 rc=0 reason=admitted cpu=10$' "$tmp/lines" || fail "the label was not made safe: $(tail -1 "$tmp/lines")"
+[ "$(awk '{ print NF }' "$tmp/lines" | sort -u)" = 6 ] || fail 'a line does not have six fields'
 # An odd label cannot add a field or a line.
 rm -f "$T"; set_host 10 80
 growth_gate_admit alpha 3 $'x y\nts=1 op=evil=1' >/dev/null
-[ "$(wc -l < "$T" | tr -d ' ')" = 1 ] && [ "$(awk '{ print NF }' "$T")" = 5 ] && ! grep -q 'op=evil' "$T" || fail "an odd label broke the line: $(cat "$T")"
-# The sampled CPU value is the one the decision used.
+[ "$(wc -l < "$T" | tr -d ' ')" = 1 ] && [ "$(awk '{ print NF }' "$T")" = 6 ] && ! grep -q 'op=evil' "$T" || fail "an odd label broke the line: $(cat "$T")"
+# The check's CPU reading is on the line.
 rm -f "$T"; set_host 81 80; growth_gate_admit alpha 3 ci-runner-alpha-3 >/dev/null || true
-[ "$(cat "$T" | cut -d' ' -f2-)" = 'op=gate subject=ci-runner-alpha-3 rc=withheld:cpu cpu=81' ] || fail "cpu field: $(cat "$T")"
+[ "$(cut -d' ' -f2- "$T")" = 'op=gate subject=ci-runner-alpha-3 rc=1 reason=withheld:cpu cpu=81' ] || fail "cpu field: $(cat "$T")"
+# An unreadable pool is a refusal of its own, and one that the gate does not
+# explain is never silent.
+rm -f "$T"; growth_gate_reset
+if ( runner_pool() { return 1; }; growth_gate_admit_slot ci-runner-alpha-3 3 2>/dev/null ); then fail 'an unreadable pool admitted a start'; fi
+[ "$(cut -d' ' -f2- "$T")" = 'op=gate subject=ci-runner-alpha-3 rc=1 reason=withheld:pool cpu=-' ] || fail "pool line: $(cat "$T")"
+rm -f "$T"
+if ( growth_gate_evaluate() { return 1; }; growth_gate_admit alpha 3 ci-runner-alpha-3 ); then fail 'a refusal became an admission'; fi
+[ "$(cut -d' ' -f2- "$T")" = 'op=gate subject=ci-runner-alpha-3 rc=1 reason=unrecorded cpu=-' ] || fail "unrecorded line: $(cat "$T")"
 echo 'growth-gate-line: OK — decisions, output and state unchanged, every reason recorded, safe labels, failures ignored'

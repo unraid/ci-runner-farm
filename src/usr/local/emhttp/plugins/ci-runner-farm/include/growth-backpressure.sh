@@ -43,10 +43,11 @@
 # the per-tick sample and counters below are process-local. Ticks also call
 # growth_gate_reset explicitly.
 #
-# Safe to source from tests. Callers provide log(), RUNDIR, pool_mode_enabled,
-# pool_min, pool_memory, pool_cpus, autoscale_floor, BASE_RUNNER_MEMORY,
-# BASE_RUNNER_CPUS, CPU_PINNING, CI_PROVIDER, crf_cpu_pinning_choose,
-# crf_cpu_pinning_whole_cores_enabled and crf_cpu_list_expand.
+# Safe to source from tests. Callers provide log(), crf_timing_write, RUNDIR,
+# pool_mode_enabled, pool_min, pool_memory, pool_cpus, autoscale_floor,
+# BASE_RUNNER_MEMORY, BASE_RUNNER_CPUS, CPU_PINNING, CI_PROVIDER,
+# crf_cpu_pinning_choose, crf_cpu_pinning_whole_cores_enabled and
+# crf_cpu_list_expand.
 # CRF_PROC_ROOT (default /proc) lets tests supply fake proc files.
 
 GROWTH_STARTS_PER_TICK="${CRF_GROWTH_STARTS_PER_TICK:-2}"  # internal pacing, not web-settable
@@ -233,23 +234,26 @@ growth_gate_record() {
 # pass. <label> names the slot in the log.
 # Each decision on a gated start (admitted, withheld, or paced) also appends one
 # "op=gate" line to timing.log (phase-timing.sh). The line is written after the
-# decision and never changes it.
+# decision and never changes it. A refusal that set no reason is written as
+# "unrecorded", so a new refusal in the gate cannot go unseen.
 growth_gate_admit() {
   local GROWTH_GATE_REASON="" rc=0
   growth_gate_evaluate "$@" || rc=$?
-  growth_gate_timing "${3:-slot $2}" "$GROWTH_GATE_REASON"
+  [ "$rc" = 0 ] || : "${GROWTH_GATE_REASON:=unrecorded}"
+  growth_gate_timing "${3:-slot $2}" "$rc" "$GROWTH_GATE_REASON"
   return "$rc"
 }
 
-# Append the timing line of one decision: op=gate subject=<slot> rc=<reason>
-# cpu=<host CPU percent the decision used, or ->. A start that is not gated has
-# no reason and writes nothing. A failed write never reaches the caller.
+# Append the timing line of one decision: op=gate subject=<label> rc=<0|1>
+# reason=<why> cpu=<host CPU percent this check had read, or - if none>. A start
+# that is not gated has no reason and writes nothing. A failed write never
+# reaches the caller.
 growth_gate_timing() {
-  local subject="$1" reason="$2" cpu="${GROWTH_CPU_PCT:-}"
+  local subject="$1" rc="$2" reason="$3" cpu="${GROWTH_CPU_PCT:-}"
   [ -n "$reason" ] || return 0
   subject="${subject//[^A-Za-z0-9._-]/_}"
   growth_uint "$cpu" || cpu=-
-  crf_timing_write "op=gate subject=${subject:--} rc=$reason cpu=$cpu" >/dev/null 2>&1 || true
+  crf_timing_write "op=gate subject=$subject rc=$rc reason=$reason cpu=$cpu" >/dev/null 2>&1 || true
 }
 
 growth_gate_evaluate() {

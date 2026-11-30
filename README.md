@@ -835,32 +835,41 @@ replacement, so add the repeats. `op=lock` lines give the wait for the fleet
 lock, the time it was held (`hold_ms`), and the time the holder gave it back
 in between, for example in a pause between replacements (`released_ms`, not
 part of `hold_ms`). `rc=busy` marks a check that skipped because the lock was
-taken. On every other line above, `rc` is the operation's exit status.
+taken, and `rc=busy` on an exit batch or a command that gave up waiting for it.
+Otherwise `rc` is the operation's exit status.
 
 `op=gate` lines record each decision of the growth gate on a start above the
-pool minimum. They have no `total_ms`, and their `rc` is the reason instead of
-a number:
+pool minimum. They have no `total_ms`. `rc` is 0 when the gate allowed the
+start and 1 when it did not, and `reason` says why:
 
 ```text
-ts=1767225620.789 op=gate subject=ci-runner-build-10 rc=withheld:cpu cpu=84
+ts=1767225620.789 op=gate subject=ci-runner-build-10 rc=1 reason=withheld:cpu cpu=84
 ```
 
-| `rc` | Meaning |
+| `reason` | Meaning |
 | --- | --- |
 | `admitted` | The gate allowed the start. |
 | `withheld:cpu` | Host CPU was above the ceiling. |
 | `withheld:cpu-block` | The CPU block the runner would get was busy. |
 | `withheld:memory`, `withheld:memory-pressure` | Not enough free memory, or memory pressure. |
 | `withheld:metrics`, `withheld:settings` | Host metrics could not be read, or a setting is invalid. |
+| `withheld:pool` | The slot's pool could not be read. |
 | `paced:count` | This check had already admitted its limit of starts. |
 | `paced:block` | This check had already admitted a start on a measured CPU block. |
+| `unrecorded` | The gate refused without giving a reason. |
 
-`cpu` is the host CPU percent the decision used, or `-` when there was none. The
-subject has any character outside letters, digits, `.`, `_` and `-` replaced by
-`_`. Starts that are not gated, and checks that never reach the gate (for
-example a slot not yet confirmed as exited), write no line. A slot that stays
-held writes a line on each check that asks the gate about it, so on a busy farm
-these lines make the file reach its limit sooner and it covers a shorter time.
+`cpu` is the host CPU percent this check had read, or `-` if it had read none.
+The gate decides `withheld:settings` and `paced:count` without reading the CPU,
+so those lines can show the reading of an earlier decision in the same check. `subject` is the
+slot name. In the single layout it is `runner_<n>`, the number of runners the
+start would reach, not a slot name. Characters outside letters, digits, `.`,
+`_` and `-` become `_`.
+
+Starts that are not gated write no line. Neither do checks that never ask the
+gate, for example about a slot that is not yet confirmed as exited. A line is
+about 80 bytes. A held slot writes one each time a check asks about it, which can
+be more than once per check interval. These lines share the size limit below, so
+the file covers a shorter time when slots are held.
 
 The file stays under 4 MiB: when it grows past that, its older half is
 dropped. It is never written to flash. Timing never changes what an

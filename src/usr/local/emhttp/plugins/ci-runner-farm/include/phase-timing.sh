@@ -5,10 +5,10 @@
 # tick, an exit-event batch, a fleet.lock hold) appends one line to
 # $RUNDIR/timing.log:
 #   ts=<epoch.ms> op=<operation> subject=<slot or caller> rc=<exit> total_ms=<n> <phase>_ms=<n> ...
-# rc is the exit status, or "busy" for a fleet.lock try that found it taken.
-# The growth gate adds one line per decision on a gated start, with its reason
-# as rc and no total (growth_gate_timing in growth-backpressure.sh):
-#   ts=<epoch.ms> op=gate subject=<slot> rc=<reason> cpu=<percent or ->
+# rc is the exit status, or "busy" when fleet.lock was not obtained. The growth
+# gate adds one line per decision on a gated start, with no total
+# (growth_gate_timing in growth-backpressure.sh):
+#   ts=<epoch.ms> op=gate subject=<label> rc=<0 or 1> reason=<why> cpu=<percent or ->
 # A phase is the time since the previous mark, so the phases of one line add
 # up to at most its total (an early return or an unmarked tail is not a
 # phase). A phase key can repeat, for example once per replacement; sum the
