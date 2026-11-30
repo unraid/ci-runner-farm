@@ -246,8 +246,8 @@ growth_gate_admit() {
 
 # Append the timing line of one decision: op=gate subject=<label> rc=<0|1>
 # reason=<why> cpu=<host CPU percent this check had read, or - if none>. A start
-# that is not gated has no reason and writes nothing. A failed write never
-# reaches the caller.
+# that is not gated has no reason and writes nothing, except a slot whose pool
+# cannot be read (growth_gate_admit_slot). A failed write never reaches the caller.
 growth_gate_timing() {
   local subject="$1" rc="$2" reason="$3" cpu="${GROWTH_CPU_PCT:-}"
   [ -n "$reason" ] || return 0

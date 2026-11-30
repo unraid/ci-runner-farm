@@ -859,15 +859,18 @@ ts=1767225620.789 op=gate subject=ci-runner-build-10 rc=1 reason=withheld:cpu cp
 | `unrecorded` | The gate refused without giving a reason. |
 
 `cpu` is the host CPU percent this check had read, or `-` if it had read none.
-The gate decides `withheld:settings` and `paced:count` without reading the CPU,
-so those lines can show the reading of an earlier decision in the same check. `subject` is the
-slot name. In the single layout it is `runner_<n>`, the number of runners the
-start would reach, not a slot name. Characters outside letters, digits, `.`,
+The gate decides `withheld:settings`, `withheld:pool`, `paced:count` and
+`unrecorded` without reading the CPU, so those lines can show the reading of an
+earlier decision in the same check. `subject` is the
+slot name. For a new runner in the single layout it is `runner_<n>`, the number
+of runners the start would reach, not a slot name. Characters outside letters, digits, `.`,
 `_` and `-` become `_`.
 
-Starts that are not gated write no line. Neither do checks that never ask the
+Starts that are not gated write no line. The one exception is
+`withheld:pool`: it is written for any start of a slot whose pool cannot be
+read, even a refill, because the floor is not known then. Neither do checks that never ask the
 gate, for example about a slot that is not yet confirmed as exited. A line is
-about 80 bytes. A held slot writes one each time a check asks about it, which can
+about 85 bytes. A held slot writes one each time a check asks about it, which can
 be more than once per check interval. These lines share the size limit below, so
 the file covers a shorter time when slots are held.
 
