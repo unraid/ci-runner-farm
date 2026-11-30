@@ -117,7 +117,9 @@ rm -f "$T"; set_host 81 80; growth_gate_admit alpha 3 ci-runner-alpha-3 >/dev/nu
 # line. The caller's own variables are untouched.
 pool_refusal() {
   local rc=7 status=0
-  rm -f "$RUNDIR/growth-gate.state"; growth_gate_reset
+  # One earlier admission, so the counters are not at their fresh values.
+  set_host 50 80; growth_gate_admit alpha 3 ci-runner-alpha-3 >/dev/null 2>&1
+  rm -f "$RUNDIR/growth-gate.state"
   runner_pool() { return 1; }
   growth_gate_admit_slot ci-runner-alpha-3 3 || status=$?
   unset -f runner_pool
@@ -128,10 +130,10 @@ pool_refusal() {
 }
 rm -f "$T"
 pool_on="$( (pool_refusal) 2>&1 )"
-[ "$(cut -d' ' -f2- "$T")" = 'op=gate subject=ci-runner-alpha-3 rc=1 reason=withheld:pool cpu=-' ] || fail "pool line: $(cat "$T")"
+[ "$(tail -1 "$T" | cut -d' ' -f2-)" = 'op=gate subject=ci-runner-alpha-3 rc=1 reason=withheld:pool cpu=50' ] || fail "pool line: $(cat "$T")"
 pool_off="$( (growth_gate_timing() { :; }; pool_refusal) 2>&1 )"
 [ "$pool_on" = "$pool_off" ] || fail "the pool line changed the refusal: $(diff <(printf '%s\n' "$pool_off") <(printf '%s\n' "$pool_on") || true)"
-[ "$pool_off" = $'[ci-runner-farm] ERROR: growth backpressure: could not read the pool of ci-runner-alpha-3\nstatus=1 rc=7 state= decisions= gate=false|0|0|false||||/' ] \
+[ "$pool_off" = $'[ci-runner-farm] ERROR: growth backpressure: could not read the pool of ci-runner-alpha-3\nstatus=1 rc=7 state= decisions=alpha gate=true|1|4294967296|false||50|85899345920|/' ] \
   || fail "pool refusal: $pool_off"
 rm -f "$T"; growth_gate_reset
 if ( growth_gate_evaluate() { return 1; }; growth_gate_admit alpha 3 ci-runner-alpha-3 ); then fail 'a refusal became an admission'; fi
