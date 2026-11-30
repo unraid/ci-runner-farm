@@ -155,10 +155,9 @@ before='pressure retired staged prune replenish candidates replace-ci-runner-1'
 whole="$before replace-ci-runner-2 heal reap "
 # The tick holds the lock, as the daemon's tick does.
 locked_tick() { ( flock 8; lifecycle_tick ) 8>"$lock"; }
-# The pause between slots: another process takes the lock and keeps it for a
-# second, so the tick cannot take it back.
-# It holds the lock until the test lets it go (release), so the tick cannot
-# take it back late. A tick that never gave the lock back fails, not hangs.
+# The pause between slots: another process takes the lock and holds it until
+# the test lets it go (release), so the tick cannot take it back. A tick that
+# never gave the lock back fails, not hangs.
 release="$tmp/release"
 rival_pause() {
   rm -f "$release"
