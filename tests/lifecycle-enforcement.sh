@@ -157,12 +157,18 @@ whole="$before replace-ci-runner-2 heal reap "
 locked_tick() { ( flock 8; lifecycle_tick ) 8>"$lock"; }
 # The pause between slots: another process takes the lock and keeps it for a
 # second, so the tick cannot take it back.
+# It holds the lock until the test lets it go (release), so the tick cannot
+# take it back late. A tick that never gave the lock back fails, not hangs.
+release="$tmp/release"
 rival_pause() {
-  ( exec 8>"$lock"; flock 8; : > "$holder"; command sleep 1; rm -f "$holder" ) &
-  until [ -e "$holder" ]; do command sleep 0.01; done
+  rm -f "$release"
+  ( exec 8>"$lock"; flock -w 5 8 || exit 0; : > "$holder"
+    for _ in $(seq 1000); do [ -e "$release" ] && break; command sleep 0.01; done; rm -f "$holder" ) &
+  for _ in $(seq 500); do [ -e "$holder" ] && return 0; command sleep 0.01; done
+  fail 'the tick kept the lock in its pause'
 }
 reset_tick() {
-  while [ -e "$holder" ]; do command sleep 0.05; done
+  : > "$release"; while [ -e "$holder" ]; do command sleep 0.05; done
   : > "$steps"; rm -f "$tmp/replace-fails" "$tmp/heal-fails"
   provider_call() { step candidates; printf 'ci-runner-1\nci-runner-2\n'; }
   reload_locked_snapshot() { :; }
@@ -174,6 +180,9 @@ reset_tick() {
 reset_tick
 locked_tick || fail 'a whole tick failed'
 [ "$(cat "$steps")" = "$whole" ] || fail "a tick that keeps the lock changed its steps: $(cat "$steps")"
+tick_line() { grep 'op=lifecycle-tick' "$CRF_RUNDIR/timing.log" | tail -1; }
+[[ "$(tick_line)" == *' replace_ms='*' yield_ms='*' replace_ms='*' heal_layers_ms='* ]] \
+  || fail "a whole tick lost a timing step: $(tick_line)"
 reset_tick; touch "$tmp/replace-fails"
 if locked_tick 2>/dev/null; then fail 'a failed replacement reported success'; fi
 [ "$(cat "$steps")" = "$whole" ] || fail "a failed replacement changed the steps: $(cat "$steps")"
@@ -196,6 +205,9 @@ locked_tick || fail 'a one-slot tick failed'
 reset_tick; sleep() { rival_pause; }
 locked_tick || fail 'a tick that lost the lock failed'
 [ "$(cat "$steps")" = "$before " ] || fail "the tick went on after it lost the lock: $(cat "$steps")"
+# Its timing line ends at the last replacement: the failed pause and the skipped
+# steps are not timed.
+[[ "$(tick_line)" =~ \ replace_ms=[0-9]+$ ]] || fail "a lost pause changed the timing line: $(tick_line)"
 # A failed replacement before the loss is still reported.
 reset_tick; sleep() { rival_pause; }; touch "$tmp/replace-fails"
 if locked_tick 2>/dev/null; then fail 'a lost lock hid a failed replacement'; fi
