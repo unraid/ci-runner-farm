@@ -71,12 +71,16 @@ pause() {
   [ "$(request)" != stop ]
 }
 
-# The last value of KEY in the staged configuration, unquoted as the engine
-# unquotes it.
+# The last value of KEY in the staged configuration, parsed as the engine's
+# load_cfg parses it: whitespace in the key is ignored, one pair of quotes is
+# stripped from the value.
 cfg_value() {
-  local line value=""
+  local line key value=""
   while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in "$1="*) value="${line#*=}" ;; esac
+    case "$line" in ''|\#*) continue ;; esac
+    [ "${line#*=}" = "$line" ] && continue
+    key="${line%%=*}"; key="${key//[[:space:]]/}"
+    [ "$key" = "$1" ] && value="${line#*=}"
   done <"$CFG"
   value="${value%\"}"; value="${value#\"}"; value="${value%\'}"; value="${value#\'}"
   printf '%s' "$value"
@@ -100,13 +104,28 @@ unsupported() {
   printf '%s' "${found# }"
 }
 
+# Runs one engine command in the background, so SIGTERM is handled at once,
+# and keeps the heartbeat fresh while it runs (a start can pull images and a
+# stop can take minutes).
+engine() {
+  local hb rc
+  ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
+  hb=$!
+  "$ENGINE" "$@" &
+  wait $!
+  rc=$?
+  kill "$hb" 2>/dev/null
+  wait "$hb" 2>/dev/null
+  return "$rc"
+}
+
 # A full stop: the engine stops every runner, deregisters it from GitHub and
 # removes its container, like Stop on the Unraid 7 settings page. Runners left
 # by an earlier controller are included. Then wait for the plugin to clear the
 # request and start over.
 stop_fleet() {
   state "stopping"
-  if { "$ENGINE" stop & wait $!; }; then
+  if engine stop; then
     state "stopped"
   else
     state "failed:engine stop failed (see the controller log)"
@@ -188,9 +207,10 @@ while :; do
     cache_root="$(cfg_value CACHE_ROOT)"
     if [ -n "$cache_root" ] && install -d -m 0700 -- "$cache_root/.controller" 2>/dev/null; then
       export CRF_HISTORY_FILE="$cache_root/.controller/recommendations.history"
+    else
+      printf '%s controller: warning: no usable CACHE_ROOT; recommendation history stays in RAM\n' "$(date -u +%FT%TZ)"
     fi
-    # In the background so SIGTERM is handled at once, not after the engine.
-    if { "$ENGINE" start & wait $!; }; then
+    if engine start; then
       state "running"
       retry_polls="$RETRY_MIN_POLLS"
       supervise

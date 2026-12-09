@@ -9,7 +9,8 @@
 # 3. a failed start is retried, never stops runners, and recovers;
 # 4. a missing lifecycle daemon is fine with no runners; with runners the
 #    controller starts it, and reports degraded only if that does not help;
-# 5. settings the controller cannot honour are refused by name;
+# 5. settings the controller cannot honour are refused by name, parsed as the
+#    engine parses them; a slow engine start keeps the heartbeat fresh;
 # 6. the recommendation history moves to the bound cache folder;
 # 7. a missing or malformed parent label stops the controller;
 # 8. the docker wrapper labels created containers, fails closed without a
@@ -130,10 +131,35 @@ terminate
 
 # 5.
 reset
-config 'CI_PROVIDER="github"' 'CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
+config 'CI_PROVIDER="github"' ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
 wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CPU_PINNING kvm-label"
 [ "$(count start)" = 0 ] || fail "started an unsupported configuration"
+terminate
+
+# 5b.
+reset
+config 'CI_PROVIDER="github"'
+cat >"$work/engine-slow" <<SLOW
+#!/usr/bin/env bash
+if [ "\$1" = start ]; then sleep 1; fi
+exec "$work/engine" "\$@"
+SLOW
+chmod +x "$work/engine-slow"
+: >"$work/log"
+CRF_CFGDIR="$work/config" CRF_RUNDIR="$work/run" CRF_CONTROL_DIR="$work/control" \
+CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller \
+CRF_CONTROLLER_ENGINE="$work/engine-slow" CRF_CONTROLLER_HOOK_SOURCE="$work/hook.sh" \
+CRF_CONTROLLER_DOCKER="$work/docker" CRF_CONTROLLER_POLL_SECONDS=0.05 \
+  bash controller/entrypoint.sh >>"$work/log" 2>&1 &
+pid=$!
+wait_for "$work/control/state" starting
+sleep 0.2
+rm -f "$work/control/heartbeat"
+sleep 0.3
+grep -qx starting "$work/control/state" || fail "start finished too early for this check"
+[ -s "$work/control/heartbeat" ] || fail "heartbeat not refreshed during a slow start"
+wait_for "$work/control/state" running
 terminate
 
 # 6.
