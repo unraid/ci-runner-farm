@@ -27,13 +27,20 @@ same path, and the DinD job-completed hook is staged under `CRF_RUNDIR`
 
 Control files:
 
-- `control/request`: the plugin writes `stop` to drain and remove every
-  runner (the engine's `stop`, which also deregisters them from GitHub).
-  Removing the file starts the farm again.
+- `control/request`: the plugin writes `stop` to stop and remove every
+  runner, including runners an earlier controller left running. This is the
+  engine's `stop`, the same as Stop on the Unraid 7 settings page: it
+  deregisters runners from GitHub and does not wait for running jobs. To
+  drain first, set the pools to zero (the converge does this) and wait until
+  no runner is busy. Removing the file starts the farm again.
 - `control/state`: the controller writes `waiting:configuration`, `starting`,
   `running`, `stopping`, `stopped`, `detached` or `failed:<reason>`. Core
   starts the controller as soon as the plugin is active, so it waits for the
   plugin to stage a configuration.
+
+A failed start, or a lifecycle daemon that exits while runners exist, is
+reported as `failed:<reason>` and leaves running runners alone. A stop request
+still works from that state.
 
 `SIGTERM` exits without touching the runners. Core gives a workload at most
 25 seconds to stop, which is too short to drain a fleet, so a Core stop or
@@ -50,3 +57,14 @@ docker build --platform linux/amd64 --file controller/Dockerfile \
 `tests/controller-entrypoint.sh` checks the control-file contract with a fake
 engine. The `Controller image` workflow publishes
 `ghcr.io/unraid/ci-runner-farm-controller:<commit>` from `main`.
+
+## Not supported in the controller yet
+
+These need host access that Core's broker grant does not give (Linear
+U8-2942):
+
+- runners with the `kvm` label (the engine checks `/dev/kvm` and reads its
+  group);
+- `CPU_PINNING` (reads host `cpu.stat`);
+- `NETWORK_ISOLATION=strict` (writes iptables rules);
+- `STORAGE_START_GUARD` (measures the host Docker data root).

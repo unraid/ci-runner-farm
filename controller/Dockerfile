@@ -17,11 +17,13 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 FROM docker:29-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c AS docker-cli
 
+# php-cli, sqlite3 and psmisc (fuser) are for the engine's pnpm store recovery
+# checks (pnpm-recovery.sh); the Unraid 7 host provides them.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update \
  && apt-get install --yes --no-install-recommends \
       bash ca-certificates coreutils curl findutils gawk grep iproute2 iptables \
-      perl procps sed tini util-linux \
+      perl php-cli procps psmisc sed sqlite3 tini util-linux \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/libexec/ci-runner-farm/docker
 COPY controller/docker-wrapper.sh /usr/local/bin/docker
