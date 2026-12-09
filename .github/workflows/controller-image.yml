@@ -1,0 +1,82 @@
+name: Controller image
+
+# Builds the Unraid 8 controller image that the ci-runner-farm Core plugin runs
+# (controller/Dockerfile). Pull requests build it and run the entrypoint test.
+# Pushes to main publish ghcr.io/unraid/ci-runner-farm-controller:<commit> and
+# write the pushed digest to the job summary; the Core plugin pins that digest.
+
+on:
+  pull_request:
+    paths:
+      - controller/**
+      - src/usr/local/emhttp/plugins/ci-runner-farm/include/**
+      - src/usr/local/emhttp/plugins/ci-runner-farm/default*
+      - cmd/**
+      - internal/**
+      - pkg/**
+      - go.mod
+      - go.sum
+      - tests/controller-entrypoint.sh
+      - .github/workflows/controller-image.yml
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/unraid/ci-runner-farm-controller
+
+jobs:
+  build:
+    name: Build controller image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the controller entrypoint
+        run: bash tests/controller-entrypoint.sh
+
+      - name: Build
+        run: |
+          docker build --platform linux/amd64 --file controller/Dockerfile \
+            --tag "$IMAGE:$GITHUB_SHA" .
+
+      - name: Check the engine and its tools inside the image
+        run: |
+          docker run --rm --entrypoint bash "$IMAGE:$GITHUB_SHA" -c '
+            set -euo pipefail
+            mkdir -p /tmp/crf/config /tmp/crf/run
+            export CRF_CFGDIR=/tmp/crf/config CRF_RUNDIR=/tmp/crf/run CRF_SOURCE_ONLY=1 CRF_FIREWALL=unmanaged
+            source /usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
+            for tool in docker sqlite3 php fuser flock findmnt perl curl ip pgrep tini; do
+              command -v "$tool" >/dev/null || { echo "missing $tool"; exit 1; }
+            done
+            test -x /usr/local/emhttp/plugins/ci-runner-farm/bin/ci-runner-auth
+            NETWORK_ISOLATION=off firewall_clear
+            echo "engine loads; tools present"
+          '
+
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")"
+          echo "Published \`$digest\`" >>"$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io

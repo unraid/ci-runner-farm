@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Controller for the ci-runner-farm Core plugin on Unraid 8.
+#
+# The plugin stages the farm configuration and credentials in CRF_CFGDIR and
+# talks to this process through files in CRF_CONTROL_DIR. Both live under
+# Core's plugin runtime root, which Core mounts at the same path on the host
+# and in this container, so paths the engine hands to Docker are host paths.
+#
+#   control/request    written by the plugin: "stop" stops and removes every
+#                      runner (the engine's stop).
+#   control/state      written here: waiting:configuration, starting, running,
+#                      degraded:<reason>, stopping, stopped, detached, or
+#                      failed:<reason>.
+#   control/heartbeat  written here every poll: seconds since the epoch, so
+#                      the plugin can tell a live state from a stale one.
+#
+# A failed start is retried with backoff (GitHub or the pool may not be ready
+# yet at boot). Runners are never stopped because of a failure.
+#
+# Core's runtime-ownership contract requires every child container to carry
+# net.unraid.plugin.workload.parent. The image's docker wrapper adds
+# CRF_CONTAINER_PARENT_LABEL to every `docker run` and `docker create`.
+#
+# SIGTERM (Core stopping or replacing this container, with a stop timeout of
+# at most 25 s) exits without touching the runners. Ephemeral runners keep
+# their current job, and the next start adopts them, as the Unraid 7 package
+# does when Docker stops. Runners are stopped only through the "stop" request.
+set -uo pipefail
+
+ENGINE="${CRF_CONTROLLER_ENGINE:-/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh}"
+HOOK_SOURCE="${CRF_CONTROLLER_HOOK_SOURCE:-/usr/local/emhttp/plugins/ci-runner-farm/include/runner-job-cleanup.sh}"
+POLL_SECONDS="${CRF_CONTROLLER_POLL_SECONDS:-5}"
+DOCKER="${CRF_CONTROLLER_DOCKER:-docker}"
+LIFECYCLE_CHECK_EVERY="${CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY:-6}"   # polls; about 30 s
+RETRY_MIN_POLLS="${CRF_CONTROLLER_RETRY_MIN_POLLS:-6}"               # about 30 s
+RETRY_MAX_POLLS="${CRF_CONTROLLER_RETRY_MAX_POLLS:-120}"             # about 10 min
+
+: "${CRF_CFGDIR:?CRF_CFGDIR must name the staged configuration directory}"
+: "${CRF_RUNDIR:?CRF_RUNDIR must name the runtime directory}"
+: "${CRF_CONTROL_DIR:?CRF_CONTROL_DIR must name the plugin control directory}"
+case "${CRF_CONTAINER_PARENT_LABEL:-}" in
+  net.unraid.plugin.workload.parent=?*/?*) ;;
+  *) echo "CRF_CONTAINER_PARENT_LABEL must be net.unraid.plugin.workload.parent=<plugin-id>/<workload-id>" >&2; exit 64 ;;
+esac
+export CRF_CFGDIR CRF_RUNDIR CRF_CONTAINER_PARENT_LABEL
+# Core's broker grant has no NET_ADMIN, so the engine must not touch iptables.
+export CRF_FIREWALL=unmanaged
+CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
+
+state() {
+  local tmp="$CRF_CONTROL_DIR/.state.$$"
+  printf '%s\n' "$1" >"$tmp" && mv -f -- "$tmp" "$CRF_CONTROL_DIR/state"
+  printf '%s controller: %s\n' "$(date -u +%FT%TZ)" "$1"
+}
+
+heartbeat() {
+  local tmp="$CRF_CONTROL_DIR/.heartbeat.$$"
+  date +%s >"$tmp" && mv -f -- "$tmp" "$CRF_CONTROL_DIR/heartbeat"
+}
+
+request() {
+  local value=""
+  [ -f "$CRF_CONTROL_DIR/request" ] && value="$(head -c 64 -- "$CRF_CONTROL_DIR/request" 2>/dev/null)"
+  printf '%s' "$value"
+}
+
+# One poll interval. Returns 1 when a stop was requested meanwhile.
+pause() {
+  sleep "$POLL_SECONDS" & wait $!
+  heartbeat
+  [ "$(request)" != stop ]
+}
+
+# The last value of KEY in the staged configuration, parsed as the engine's
+# load_cfg parses it: whitespace in the key is ignored, one pair of quotes is
+# stripped from the value.
+cfg_value() {
+  local line key value=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|\#*) continue ;; esac
+    [ "${line#*=}" = "$line" ] && continue
+    key="${line%%=*}"; key="${key//[[:space:]]/}"
+    [ "$key" = "$1" ] && value="${line#*=}"
+  done <"$CFG"
+  value="${value%\"}"; value="${value#\"}"; value="${value%\'}"; value="${value#\'}"
+  printf '%s' "$value"
+}
+
+# Engine settings this controller cannot honour yet, because Core's broker
+# grant gives no /dev/kvm, host cgroup tree, host Docker data root or firewall
+# access (Linear U8-2942), or because they would create containers without the
+# parent label. Refuse them by name instead of failing later with an engine
+# error that points elsewhere.
+unsupported() {
+  local found="" token
+  [ "$(cfg_value CI_PROVIDER)" = gitlab ] && found="$found CI_PROVIDER=gitlab"
+  [ "$(cfg_value SHARE_DOCKER_SOCK)" = true ] && found="$found SHARE_DOCKER_SOCK"
+  [ "$(cfg_value STORAGE_START_GUARD)" = true ] && found="$found STORAGE_START_GUARD"
+  [ "$(cfg_value CPU_PINNING)" = true ] && found="$found CPU_PINNING"
+  [ "$(cfg_value NETWORK_ISOLATION)" = strict ] && found="$found NETWORK_ISOLATION=strict"
+  for token in $(printf '%s,%s' "$(cfg_value RUNNER_LABELS)" "$(cfg_value RUNNER_POOLS)" | tr ',|' '  '); do
+    [ "$token" = kvm ] && { found="$found kvm-label"; break; }
+  done
+  printf '%s' "${found# }"
+}
+
+# Runs one engine command in the background, so SIGTERM is handled at once,
+# and keeps the heartbeat fresh while it runs (a start can pull images and a
+# stop can take minutes).
+HEARTBEAT_PID=""
+engine() {
+  local rc
+  ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
+  HEARTBEAT_PID=$!
+  "$ENGINE" "$@" &
+  wait $!
+  rc=$?
+  kill "$HEARTBEAT_PID" 2>/dev/null
+  wait "$HEARTBEAT_PID" 2>/dev/null
+  HEARTBEAT_PID=""
+  return "$rc"
+}
+
+# A full stop: the engine stops every runner, deregisters it from GitHub and
+# removes its container, like Stop on the Unraid 7 settings page. Runners left
+# by an earlier controller are included. Then wait for the plugin to clear the
+# request and start over.
+stop_fleet() {
+  state "stopping"
+  if engine stop; then
+    state "stopped"
+  else
+    state "failed:engine stop failed (see the controller log)"
+  fi
+  while [ "$(request)" = stop ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
+  exec "$0"
+}
+
+install -d -m 0700 -- "$CRF_CONTROL_DIR" "$CRF_RUNDIR" || { echo "cannot create runtime directories" >&2; exit 70; }
+
+on_term() {
+  [ -z "$HEARTBEAT_PID" ] || kill "$HEARTBEAT_PID" 2>/dev/null
+  state "detached"
+  exit 0
+}
+trap on_term TERM INT
+heartbeat
+
+# Core starts this workload as soon as the plugin is active. Wait for the
+# plugin to stage a configuration instead of failing.
+if [ ! -r "$CFG" ]; then
+  state "waiting:configuration"
+  while [ ! -r "$CFG" ]; do pause || stop_fleet; done
+fi
+
+# The DinD job-completed hook is bind-mounted into runners, so it must sit on
+# a host-visible path. CRF_RUNDIR is one.
+helpers="$CRF_RUNDIR/host-helpers"
+if ! install -d -m 0755 -- "$helpers" \
+  || ! install -m 0755 -- "$HOOK_SOURCE" "$helpers/runner-job-cleanup.sh"; then
+  state "failed:cannot stage the job cleanup hook"
+  while pause; do :; done
+  stop_fleet
+fi
+export CRF_JOB_CLEANUP_SCRIPT="$helpers/runner-job-cleanup.sh"
+
+[ "$(request)" = stop ] && stop_fleet
+
+# Supervise a running fleet. Returns when a stop is requested.
+supervise() {
+  local polls=0 managed
+  while pause; do
+    polls=$((polls + 1))
+    [ "$polls" -ge "$LIFECYCLE_CHECK_EVERY" ] || continue
+    polls=0
+    # The engine runs its lifecycle daemon only while it has runners, and a
+    # scale-up from zero starts it after the new runners. Start it when
+    # runners exist without it; lifecycle-start does nothing if it is alive.
+    case "$("$ENGINE" lifecycle-status 2>/dev/null)" in
+      running*) state_if_changed "running"; continue ;;
+    esac
+    if ! managed="$("$DOCKER" ps --quiet --filter label=net.unraid.ci-runner-farm.managed=true 2>/dev/null)"; then
+      state_if_changed "degraded:cannot list runners"
+      continue
+    fi
+    if [ -z "$managed" ]; then
+      state_if_changed "running"
+    elif "$ENGINE" lifecycle-start >/dev/null 2>&1 \
+      && case "$("$ENGINE" lifecycle-status 2>/dev/null)" in running*) true ;; *) false ;; esac; then
+      state_if_changed "running"
+    else
+      state_if_changed "degraded:lifecycle daemon is not running"
+    fi
+  done
+}
+
+state_if_changed() {
+  [ "$(cat "$CRF_CONTROL_DIR/state" 2>/dev/null)" = "$1" ] || state "$1"
+}
+
+retry_polls="$RETRY_MIN_POLLS"
+while :; do
+  problem="$(unsupported)"
+  if [ -n "$problem" ]; then
+    state "failed:not supported in the Unraid 8 controller yet: $problem"
+  else
+    state "starting"
+    # The engine keeps its recommendation history in CFGDIR, which is RAM
+    # here; keep it on the bound pool folder instead so it survives a reboot.
+    cache_root="$(cfg_value CACHE_ROOT)"
+    if [ -n "$cache_root" ] && install -d -m 0700 -- "$cache_root/.controller" 2>/dev/null; then
+      export CRF_HISTORY_FILE="$cache_root/.controller/recommendations.history"
+    else
+      printf '%s controller: warning: no usable CACHE_ROOT; recommendation history stays in RAM\n' "$(date -u +%FT%TZ)"
+    fi
+    if engine start; then
+      state "running"
+      retry_polls="$RETRY_MIN_POLLS"
+      supervise
+      stop_fleet
+    fi
+    state "failed:engine start failed, retrying (see the controller log)"
+  fi
+  # A partial start leaves the runners and daemons it started; the next start
+  # adopts them and fills the missing slots.
+  for _ in $(seq 1 "$retry_polls"); do pause || stop_fleet; done
+  retry_polls=$((retry_polls * 2))
+  [ "$retry_polls" -le "$RETRY_MAX_POLLS" ] || retry_polls="$RETRY_MAX_POLLS"
+done
