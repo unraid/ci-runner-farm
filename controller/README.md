@@ -34,13 +34,24 @@ Control files:
   drain first, set the pools to zero (the converge does this) and wait until
   no runner is busy. Removing the file starts the farm again.
 - `control/state`: the controller writes `waiting:configuration`, `starting`,
-  `running`, `stopping`, `stopped`, `detached` or `failed:<reason>`. Core
-  starts the controller as soon as the plugin is active, so it waits for the
-  plugin to stage a configuration.
+  `running`, `degraded:<reason>`, `stopping`, `stopped`, `detached` or
+  `failed:<reason>`. Core starts the controller as soon as the plugin is
+  active, so it waits for the plugin to stage a configuration.
+- `control/heartbeat`: seconds since the epoch, written every poll, so the
+  plugin can tell a live state from one left by a controller that died.
 
-A failed start, or a lifecycle daemon that exits while runners exist, is
-reported as `failed:<reason>` and leaves running runners alone. A stop request
-still works from that state.
+A failed start is reported as `failed:<reason>` and retried with backoff (30 s
+doubling to 10 minutes), because GitHub or the pool may not be ready at boot.
+A partial start keeps what it started; the retry fills the missing slots. If
+runners exist without the engine's lifecycle daemon (a scale-up from zero
+starts it last), the controller starts it, and reports `degraded:<reason>`
+only if that fails. Failures never stop runners; a stop request works from any
+state.
+
+`CFGDIR` is RAM here, so the controller points the engine's recommendation
+history (`CRF_HISTORY_FILE`) at `<CACHE_ROOT>/.controller/` on the bound pool
+folder. `CACHE_ROOT` must be a folder under `/mnt/<pool>/`, not a `/mnt/user`
+share (the engine's own rule).
 
 `SIGTERM` exits without touching the runners. Core gives a workload at most
 25 seconds to stop, which is too short to drain a fleet, so a Core stop or
@@ -60,11 +71,19 @@ engine. The `Controller image` workflow publishes
 
 ## Not supported in the controller yet
 
-These need host access that Core's broker grant does not give (Linear
-U8-2942):
+The controller refuses these by name (`failed:not supported in the Unraid 8
+controller yet: ...`) instead of failing later. Most need host access that
+Core's broker grant does not give (Linear U8-2942):
 
 - runners with the `kvm` label (the engine checks `/dev/kvm` and reads its
   group);
 - `CPU_PINNING` (reads host `cpu.stat`);
-- `NETWORK_ISOLATION=strict` (writes iptables rules);
-- `STORAGE_START_GUARD` (measures the host Docker data root).
+- `NETWORK_ISOLATION=strict` (writes iptables rules; the engine runs with
+  `CRF_FIREWALL=unmanaged`);
+- `STORAGE_START_GUARD` (measures the host Docker data root);
+- `SHARE_DOCKER_SOCK` and `CI_PROVIDER=gitlab`, which create containers on
+  the host daemon without Core's parent label.
+
+Uninstalling the plugin while the farm runs leaves runners running, because
+Core has no uninstall hook distinct from an ordinary unload. Run the plugin's
+`stop` first.

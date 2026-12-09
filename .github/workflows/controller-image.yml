@@ -55,6 +55,21 @@ jobs:
           docker build --platform linux/amd64 --file controller/Dockerfile \
             --tag "$IMAGE:$GITHUB_SHA" .
 
+      - name: Check the engine and its tools inside the image
+        run: |
+          docker run --rm --entrypoint bash "$IMAGE:$GITHUB_SHA" -c '
+            set -euo pipefail
+            mkdir -p /tmp/crf/config /tmp/crf/run
+            export CRF_CFGDIR=/tmp/crf/config CRF_RUNDIR=/tmp/crf/run CRF_SOURCE_ONLY=1 CRF_FIREWALL=unmanaged
+            source /usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
+            for tool in docker sqlite3 php fuser flock findmnt perl curl ip pgrep tini; do
+              command -v "$tool" >/dev/null || { echo "missing $tool"; exit 1; }
+            done
+            test -x /usr/local/emhttp/plugins/ci-runner-farm/bin/ci-runner-auth
+            NETWORK_ISOLATION=off firewall_clear
+            echo "engine loads; tools present"
+          '
+
       - name: Publish
         if: github.event_name != 'pull_request'
         env:

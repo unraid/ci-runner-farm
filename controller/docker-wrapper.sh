@@ -4,7 +4,11 @@
 # docker commands pass through unchanged.
 real="${CRF_REAL_DOCKER:-/usr/local/libexec/ci-runner-farm/docker}"
 label="${CRF_CONTAINER_PARENT_LABEL:-}"
-[ -n "$label" ] || exec "$real" "$@"
+case "${1:-}${2:+ $2}" in
+  run*|create*|"container run"*|"container create"*)
+    # Fail closed: Core requires the label on every child container.
+    [ -n "$label" ] || { echo "docker wrapper: CRF_CONTAINER_PARENT_LABEL is not set" >&2; exit 125; } ;;
+esac
 case "${1:-}" in
   run|create)
     sub="$1"; shift
