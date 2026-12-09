@@ -2597,7 +2597,16 @@ write_dind_config() {
 # number first so deletes don't renumber out from under us. Covers the scoped
 # FORWARD hooks, DOCKER-USER policy, and INPUT rules for the host's own IPs.
 # Idempotent.
+# The Unraid 8 controller (CRF_FIREWALL=unmanaged) has no permission to change
+# host firewall rules. It never installs any, so there is nothing to clear, and
+# strict isolation is refused instead of silently running unrestricted.
+firewall_unmanaged() { [ "${CRF_FIREWALL:-managed}" = unmanaged ]; }
+firewall_unmanaged_strict_error() {
+  err "strict isolation needs host firewall access, which this controller does not have; use NETWORK_ISOLATION=off or isolate"
+}
+
 firewall_clear() {
+  firewall_unmanaged && return 0
   command -v iptables >/dev/null 2>&1 || return 0
   local chain n listing failed=0
   for chain in FORWARD DOCKER-USER INPUT; do
@@ -2816,6 +2825,7 @@ firewall_allow_current_policy() {
 # current policy alongside old rules still protecting stale managers.
 firewall_prepare_replacement() {
   [ "$NETWORK_ISOLATION" = strict ] || return 0
+  if firewall_unmanaged; then firewall_unmanaged_strict_error; return 1; fi
   command -v iptables >/dev/null 2>&1 \
     || { err "strict isolation needs iptables — egress NOT restricted"; return 1; }
   local rules
@@ -2838,6 +2848,11 @@ firewall_prepare_replacement() {
 # strict rules when the selected mode is now off/isolate).
 firewall_apply() {
   validate_artifact_endpoint || return 1
+  if firewall_unmanaged; then
+    [ "$NETWORK_ISOLATION" != strict ] && return 0
+    firewall_unmanaged_strict_error
+    return 1
+  fi
   local live
   live="$(managed_names)" \
     || { err "could not verify the managed fleet before applying firewall state"; return 1; }

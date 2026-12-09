@@ -31,6 +31,8 @@ LIFECYCLE_CHECK_EVERY="${CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY:-6}"   # polls; ab
 : "${CRF_RUNDIR:?CRF_RUNDIR must name the runtime directory}"
 : "${CRF_CONTROL_DIR:?CRF_CONTROL_DIR must name the plugin control directory}"
 export CRF_CFGDIR CRF_RUNDIR
+# Core's broker grant has no NET_ADMIN, so the engine must not touch iptables.
+export CRF_FIREWALL=unmanaged
 
 state() {
   local tmp="$CRF_CONTROL_DIR/.state.$$"

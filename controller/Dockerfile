@@ -39,4 +39,5 @@ RUN chmod 0755 /usr/local/bin/ci-runner-farm-controller /usr/local/bin/docker \
       /usr/local/emhttp/plugins/ci-runner-farm/include/*.sh \
       /usr/local/emhttp/plugins/ci-runner-farm/include/providers/*.sh \
       /usr/local/emhttp/plugins/ci-runner-farm/bin/ci-runner-auth
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ci-runner-farm-controller"]
+# -s: the broker shares the host PID namespace, so tini is not PID 1.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/ci-runner-farm-controller"]

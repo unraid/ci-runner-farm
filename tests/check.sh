@@ -32,6 +32,7 @@ php tests/page-template-syntax.php "$RUNTIME"
 echo "== Contracts and package =="
 bash tests/config-parity.sh
 bash tests/controller-entrypoint.sh
+bash tests/firewall-unmanaged.sh
 bash tests/image-validation.sh
 bash tests/boot-log.sh
 bash tests/editorconfig.sh
