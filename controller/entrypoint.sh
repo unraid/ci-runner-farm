@@ -107,15 +107,17 @@ unsupported() {
 # Runs one engine command in the background, so SIGTERM is handled at once,
 # and keeps the heartbeat fresh while it runs (a start can pull images and a
 # stop can take minutes).
+HEARTBEAT_PID=""
 engine() {
-  local hb rc
+  local rc
   ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
-  hb=$!
+  HEARTBEAT_PID=$!
   "$ENGINE" "$@" &
   wait $!
   rc=$?
-  kill "$hb" 2>/dev/null
-  wait "$hb" 2>/dev/null
+  kill "$HEARTBEAT_PID" 2>/dev/null
+  wait "$HEARTBEAT_PID" 2>/dev/null
+  HEARTBEAT_PID=""
   return "$rc"
 }
 
@@ -137,6 +139,7 @@ stop_fleet() {
 install -d -m 0700 -- "$CRF_CONTROL_DIR" "$CRF_RUNDIR" || { echo "cannot create runtime directories" >&2; exit 70; }
 
 on_term() {
+  [ -z "$HEARTBEAT_PID" ] || kill "$HEARTBEAT_PID" 2>/dev/null
   state "detached"
   exit 0
 }
