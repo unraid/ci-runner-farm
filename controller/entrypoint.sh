@@ -7,8 +7,12 @@
 # and in this container, so paths the engine hands to Docker are host paths.
 #
 #   control/request  written by the plugin: "stop" asks for a full drain.
-#   control/state    written here: starting, running, stopping, stopped,
-#                    or failed:<reason>.
+#   control/state    written here: waiting:configuration, starting, running,
+#                    stopping, stopped, detached, or failed:<reason>.
+#
+# Core's runtime-ownership contract requires every child container to carry
+# net.unraid.plugin.workload.parent. The image's docker wrapper adds
+# CRF_CONTAINER_PARENT_LABEL to every `docker run` and `docker create`.
 #
 # SIGTERM (Core stopping or replacing this container, with a stop timeout of
 # at most 25 s) exits without touching the runners. Ephemeral runners keep
@@ -54,7 +58,12 @@ on_term() {
 }
 trap on_term TERM INT
 
-[ -r "$CRF_CFGDIR/ci-runner-farm.cfg" ] || fail "configuration missing"
+# Core starts this workload as soon as the plugin is active. Wait for the
+# plugin to stage a configuration instead of failing.
+if [ ! -r "$CRF_CFGDIR/ci-runner-farm.cfg" ]; then
+  state "waiting:configuration"
+  while [ ! -r "$CRF_CFGDIR/ci-runner-farm.cfg" ]; do sleep "$POLL_SECONDS" & wait $!; done
+fi
 
 # The DinD job-completed hook is bind-mounted into runners, so it must sit on
 # a host-visible path. CRF_RUNDIR is one.

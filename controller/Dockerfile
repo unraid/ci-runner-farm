@@ -23,7 +23,8 @@ RUN apt-get update \
       bash ca-certificates coreutils curl findutils gawk grep iproute2 iptables \
       perl procps sed tini util-linux \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker-cli /usr/local/bin/docker /usr/local/libexec/ci-runner-farm/docker
+COPY controller/docker-wrapper.sh /usr/local/bin/docker
 COPY src/usr/local/emhttp/plugins/ci-runner-farm/include /usr/local/emhttp/plugins/ci-runner-farm/include
 COPY src/usr/local/emhttp/plugins/ci-runner-farm/default.cfg \
      src/usr/local/emhttp/plugins/ci-runner-farm/default.Dockerfile \
@@ -32,7 +33,7 @@ COPY src/usr/local/emhttp/plugins/ci-runner-farm/default.cfg \
      /usr/local/emhttp/plugins/ci-runner-farm/
 COPY --from=auth /out/ci-runner-auth /usr/local/emhttp/plugins/ci-runner-farm/bin/ci-runner-auth
 COPY controller/entrypoint.sh /usr/local/bin/ci-runner-farm-controller
-RUN chmod 0755 /usr/local/bin/ci-runner-farm-controller \
+RUN chmod 0755 /usr/local/bin/ci-runner-farm-controller /usr/local/bin/docker \
       /usr/local/emhttp/plugins/ci-runner-farm/include/*.sh \
       /usr/local/emhttp/plugins/ci-runner-farm/include/providers/*.sh \
       /usr/local/emhttp/plugins/ci-runner-farm/bin/ci-runner-auth

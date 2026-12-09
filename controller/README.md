@@ -15,6 +15,7 @@ The plugin sets these variables on the workload:
 | `CRF_CFGDIR` | Directory holding `ci-runner-farm.cfg` and the GitHub credential files (`token`, or `github-app-key.pem` with `GH_APP_*` in the config). |
 | `CRF_RUNDIR` | The engine's runtime directory. |
 | `CRF_CONTROL_DIR` | Control files shared with the plugin. |
+| `CRF_CONTAINER_PARENT_LABEL` | `net.unraid.plugin.workload.parent=ci-runner-farm/controller`. Core's broker contract requires this label on every child container; the image's `docker` wrapper adds it to each `docker run` and `docker create`. |
 
 All three sit under Core's plugin runtime root,
 `/run/unraid/plugin-workloads/ci-runner-farm`. Core mounts that root at the
@@ -29,8 +30,10 @@ Control files:
 - `control/request`: the plugin writes `stop` to drain and remove every
   runner (the engine's `stop`, which also deregisters them from GitHub).
   Removing the file starts the farm again.
-- `control/state`: the controller writes `starting`, `running`, `stopping`,
-  `stopped`, `detached` or `failed:<reason>`.
+- `control/state`: the controller writes `waiting:configuration`, `starting`,
+  `running`, `stopping`, `stopped`, `detached` or `failed:<reason>`. Core
+  starts the controller as soon as the plugin is active, so it waits for the
+  plugin to stage a configuration.
 
 `SIGTERM` exits without touching the runners. Core gives a workload at most
 25 seconds to stop, which is too short to drain a fleet, so a Core stop or
