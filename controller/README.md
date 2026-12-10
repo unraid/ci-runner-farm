@@ -40,6 +40,11 @@ Control files:
 - `control/heartbeat`: seconds since the epoch, written every poll, so the
   plugin can tell a live state from one left by a controller that died.
 
+Before each start, if the farm uses the built-in runner image
+(`IMAGE_SOURCE` is not `remote`) and `ci-runner-farm-runner:latest` is
+missing, the controller runs the engine's `build-image` once. On Unraid 7 the
+package builds it at install and whenever Docker starts.
+
 A failed start is reported as `failed:<reason>` and retried with backoff (30 s
 doubling to 10 minutes), because GitHub or the pool may not be ready at boot.
 A partial start keeps what it started; the retry fills the missing slots. If

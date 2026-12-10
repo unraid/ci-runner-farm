@@ -31,6 +31,8 @@ ENGINE="${CRF_CONTROLLER_ENGINE:-/usr/local/emhttp/plugins/ci-runner-farm/includ
 HOOK_SOURCE="${CRF_CONTROLLER_HOOK_SOURCE:-/usr/local/emhttp/plugins/ci-runner-farm/include/runner-job-cleanup.sh}"
 POLL_SECONDS="${CRF_CONTROLLER_POLL_SECONDS:-5}"
 DOCKER="${CRF_CONTROLLER_DOCKER:-docker}"
+# The engine's built-in GitHub runner image (BUILTIN_IMAGE in runner-farm.sh).
+BUILTIN_IMAGE="${CRF_CONTROLLER_BUILTIN_IMAGE:-ci-runner-farm-runner:latest}"
 LIFECYCLE_CHECK_EVERY="${CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY:-6}"   # polls; about 30 s
 RETRY_MIN_POLLS="${CRF_CONTROLLER_RETRY_MIN_POLLS:-6}"               # about 30 s
 RETRY_MAX_POLLS="${CRF_CONTROLLER_RETRY_MAX_POLLS:-120}"             # about 10 min
@@ -215,6 +217,16 @@ while :; do
       export CRF_HISTORY_FILE="$cache_root/.controller/recommendations.history"
     else
       printf '%s controller: warning: no usable CACHE_ROOT; recommendation history stays in RAM\n' "$(date -u +%FT%TZ)"
+    fi
+    # Unraid 7 builds the built-in runner image when the package installs and
+    # whenever Docker starts. Here nothing else does, so build it once when
+    # the farm uses it and it is missing; a failed build leaves the engine's
+    # own error ("not present locally") to explain the start failure.
+    if [ "$(cfg_value IMAGE_SOURCE)" != remote ] \
+      && ! "$DOCKER" image inspect "$BUILTIN_IMAGE" >/dev/null 2>&1; then
+      printf '%s controller: building the built-in runner image %s\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"
+      engine build-image \
+        || printf '%s controller: warning: building %s failed (see above)\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"
     fi
     if engine start; then
       state "running"

@@ -13,7 +13,8 @@
 #    engine parses them; CPU pinning and the kvm label start, with the engine
 #    told to learn host facts through Docker; a slow engine start keeps the
 #    heartbeat fresh;
-# 6. the recommendation history moves to the bound cache folder;
+# 6. the recommendation history moves to the bound cache folder; a missing
+#    built-in runner image is built before the start;
 # 7. a missing or malformed parent label stops the controller;
 # 8. the docker wrapper labels created containers, fails closed without a
 #    label, and passes everything else through.
@@ -40,6 +41,7 @@ exit 0
 ENGINE
 cat >"$work/docker" <<DOCKER
 #!/bin/sh
+if [ "\$1 \$2" = "image inspect" ]; then [ ! -e "$work/no-builtin-image" ]; exit; fi
 cat "$work/managed" 2>/dev/null || true
 DOCKER
 chmod +x "$work/engine" "$work/hook.sh" "$work/docker"
@@ -72,7 +74,7 @@ launch() {
 terminate() { kill -TERM "$pid"; wait "$pid" || true; pid=""; }
 reset() {
   rm -rf -- "$work/config" "$work/control" "$work/run" "$work/calls" "$work/start-rc" \
-    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache"
+    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image"
   mkdir -p "$work/config"
 }
 config() { printf '%s\n' "$@" >"$work/config/ci-runner-farm.cfg"; }
@@ -191,6 +193,29 @@ config 'CI_PROVIDER="github"' "CACHE_ROOT=\"$work/cache\""
 launch
 wait_for "$work/control/state" running
 [ "$(cat "$work/history-env")" = "$work/cache/.controller/recommendations.history" ] || fail "history env is $(cat "$work/history-env")"
+terminate
+
+# 6b. a missing built-in runner image is built once before the start; a farm
+#     that pulls a remote image, or already has the built-in one, is not.
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(sed -n '1,2p' "$work/calls" | tr '\n' ' ')" = "build-image start " ] || fail "calls were $(tr '\n' ' ' <"$work/calls")"
+terminate
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 0 ] || fail "a remote-image farm built the built-in image"
+terminate
+reset
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 0 ] || fail "a present built-in image was rebuilt"
 terminate
 
 # 7.
