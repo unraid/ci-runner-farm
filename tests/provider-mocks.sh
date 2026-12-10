@@ -249,6 +249,28 @@ FAKE
   grep -qx 'sha256:abc' "$KVM_DOCKER_LOG" || fail "the probe did not use CRF_KVM_PROBE_IMAGE"
   if awk 'BEGIN { RS = "--\n" } /^run\n/' "$KVM_DOCKER_LOG" | grep -qxF "$(builtin_image)"; then fail "the probe used the runner image although CRF_KVM_PROBE_IMAGE was set"; fi
 
+  # The runner is labelled with the group it is given, even if the probe
+  # result changes between the two reads (a TTL expiry and a new group).
+  (
+    : > "$tmp/kvm-calls"
+    github_kvm_gid() { echo x >> "$tmp/kvm-calls"; if [ "$(wc -l < "$tmp/kvm-calls")" -le 1 ]; then echo 108; else echo 109; fi; }
+    RUNNER_LABELS='self-hosted,unraid,build,kvm'
+    github_build_args 1 ci-runner-1 >/dev/null 2>&1 || fail "KVM argv generation with a changing group failed"
+    args="$(printf '%s\n' "${ARGS[@]}")"
+    printf '%s\n' "$args" | grep -A1 -Fx -- '--group-add' | tail -1 | grep -qx 108 || fail "unexpected KVM group argument"
+    label="$(printf '%s\n' "$args" | sed -n 's/^net\.unraid\.ci-runner-farm\.confgen=//p')"
+    # shellcheck disable=SC2329  # the stub is called through crf_confgen
+    expected="$(github_kvm_gid() { echo 108; }; crf_confgen)"
+    [ "$label" = "$expected" ] || fail "the runner fingerprint used a different KVM group than its arguments"
+    # Host mode never reads the captured group: a stray value changes nothing.
+    # shellcheck disable=SC2329  # the stub is called through crf_confgen
+    host_a="$(CRF_HOST_VIEW=host; github_kvm_gid() { echo 108; }; crf_confgen)"
+    # shellcheck disable=SC2329
+    host_b="$(CRF_HOST_VIEW=host; GITHUB_BUILD_KVM_GID=999; github_kvm_gid() { echo 108; }; crf_confgen)"
+    [ "$host_a" = "$host_b" ] || fail "host mode read GITHUB_BUILD_KVM_GID"
+    clear_args_tmpdir || true
+  ) || exit 1
+
   # Failures keep the host-mode error and add the probe's reason.
   expect_kvm_failure() { # reason
     : > "$KVM_DOCKER_LOG"; rm -f "$CRF_RUNDIR"/kvm-probe.*

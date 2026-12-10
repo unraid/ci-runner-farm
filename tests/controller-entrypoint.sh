@@ -212,10 +212,18 @@ wait_for "$work/control/state" running
 terminate
 reset
 touch "$work/no-builtin-image"
-config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"'
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"' 'IMAGE="ghcr.io/example/runner:1"'
 launch
 wait_for "$work/control/state" running
 [ "$(count build-image)" = 0 ] || fail "a remote-image farm built the built-in image"
+terminate
+# A remote source with no IMAGE runs the built-in image, so it is built.
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 1 ] || fail "a remote source without IMAGE did not build the built-in image"
 terminate
 reset
 touch "$work/no-builtin-image"
@@ -224,6 +232,15 @@ config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"' 'RUNNER_MODE="pools"' \
 launch
 wait_for "$work/control/state" running
 [ "$(count build-image)" = 1 ] || fail "a pool on the built-in image did not build it"
+terminate
+# Pools mode ignores the top-level source, and only the image field counts.
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'RUNNER_MODE="pools"' \
+  'RUNNER_POOLS="v3|builtin|build|unraid,build|1|1|2|1|4|16g|ghcr.io/example/runner:1"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 0 ] || fail "remote-only pools built the built-in image"
 terminate
 # 6c. the /dev/kvm probe uses the controller's own image, found through Core's
 #     workload labels; without exactly one match the engine falls back.

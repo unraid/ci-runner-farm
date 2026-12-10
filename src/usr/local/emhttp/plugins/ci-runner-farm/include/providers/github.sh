@@ -297,7 +297,14 @@ github_confgen() {
   case ",$RUNNER_LABELS," in
     *,kvm,*)
       local kvm_rc=0
-      kvm_gid="$(github_kvm_gid 2>/dev/null)" || kvm_rc=$?
+      if [ -n "${GITHUB_BUILD_KVM_GID:-}" ] && crf_host_view_docker; then
+        # github_build_args already read the group for this runner; label it
+        # with the same one it passes, even if the probe cache expires between
+        # the two reads.
+        kvm_gid="$GITHUB_BUILD_KVM_GID"
+      else
+        kvm_gid="$(github_kvm_gid 2>/dev/null)" || kvm_rc=$?
+      fi
       [ "$kvm_rc" -eq 0 ] || kvm_gid=""
       # Only a probe that did not work (exit 1) falls back to the last group a
       # probe saw. A host with no usable /dev/kvm (exit 2) reads "missing", as
@@ -1211,6 +1218,8 @@ github_build_args() {
           return 1
         fi
         kvm_gid="$kvm_out"
+        # Seen by crf_confgen below (bash locals are dynamically scoped).
+        local GITHUB_BUILD_KVM_GID="$kvm_gid"
       else
         kvm_gid="$(github_kvm_gid 2>/dev/null)" \
           || { err "runner label kvm requires group-writable /dev/kvm"; return 1; }
