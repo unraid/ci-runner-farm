@@ -10,8 +10,11 @@
 # 4. a missing lifecycle daemon is fine with no runners; with runners the
 #    controller starts it, and reports degraded only if that does not help;
 # 5. settings the controller cannot honour are refused by name, parsed as the
-#    engine parses them; a slow engine start keeps the heartbeat fresh;
-# 6. the recommendation history moves to the bound cache folder;
+#    engine parses them; CPU pinning and the kvm label start, with the engine
+#    told to learn host facts through Docker; a slow engine start keeps the
+#    heartbeat fresh;
+# 6. the recommendation history moves to the bound cache folder; a missing
+#    built-in runner image is built before the start;
 # 7. a missing or malformed parent label stops the controller;
 # 8. the docker wrapper labels created containers, fails closed without a
 #    label, and passes everything else through.
@@ -29,6 +32,8 @@ echo "\$1" >>"$work/calls"
 case "\$1" in
   start)
     printf '%s\n' "\${CRF_HISTORY_FILE:-unset}" >"$work/history-env"
+    printf '%s\n' "\${CRF_HOST_VIEW:-unset}" >"$work/host-view-env"
+    printf '%s\n' "\${CRF_KVM_PROBE_IMAGE:-unset}" >"$work/probe-image-env"
     exit "\$(cat "$work/start-rc" 2>/dev/null || echo 0)" ;;
   lifecycle-status) cat "$work/lifecycle" 2>/dev/null || echo "running (pid 1)" ;;
   lifecycle-start) [ -e "$work/lifecycle-start-fixes" ] && echo "running (pid 2)" >"$work/lifecycle" ;;
@@ -37,6 +42,12 @@ exit 0
 ENGINE
 cat >"$work/docker" <<DOCKER
 #!/bin/sh
+if [ "\$1 \$2" = "image inspect" ]; then [ ! -e "$work/no-builtin-image" ]; exit; fi
+case "\$*" in
+  "ps -q --no-trunc --filter label=net.unraid.plugin.id=ci-runner-farm --filter label=net.unraid.plugin.workload.id=controller")
+    [ -e "$work/no-self" ] || printf '%064d\n' 7; exit 0 ;;
+  "inspect -f {{.Image}} "*) printf 'sha256:%064d\n' 9; exit 0 ;;
+esac
 cat "$work/managed" 2>/dev/null || true
 DOCKER
 chmod +x "$work/engine" "$work/hook.sh" "$work/docker"
@@ -69,7 +80,7 @@ launch() {
 terminate() { kill -TERM "$pid"; wait "$pid" || true; pid=""; }
 reset() {
   rm -rf -- "$work/config" "$work/control" "$work/run" "$work/calls" "$work/start-rc" \
-    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/cache"
+    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image" "$work/no-self" "$work/probe-image-env"
   mkdir -p "$work/config"
 }
 config() { printf '%s\n' "$@" >"$work/config/ci-runner-farm.cfg"; }
@@ -131,10 +142,29 @@ terminate
 
 # 5.
 reset
-config 'CI_PROVIDER="github"' ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
+config 'CI_PROVIDER="gitlab"' ' SHARE_DOCKER_SOCK="true"' "STORAGE_START_GUARD='true'" ' NETWORK_ISOLATION=strict' \
+  ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
-wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CPU_PINNING kvm-label"
+wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
 [ "$(count start)" = 0 ] || fail "started an unsupported configuration"
+terminate
+# Each one alone is refused too.
+for refused in 'CI_PROVIDER="gitlab"|CI_PROVIDER=gitlab' 'SHARE_DOCKER_SOCK="true"|SHARE_DOCKER_SOCK' \
+  'STORAGE_START_GUARD="true"|STORAGE_START_GUARD' 'NETWORK_ISOLATION="strict"|NETWORK_ISOLATION=strict'; do
+  reset
+  config 'CI_PROVIDER="github"' "${refused%%|*}"
+  launch
+  wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: ${refused#*|}"
+  [ "$(count start)" = 0 ] || fail "started with ${refused%%|*}"
+  terminate
+done
+# CPU pinning and the kvm label (global or in a pool) work through Docker.
+reset
+config 'CI_PROVIDER="github"' ' CPU_PINNING="true"' 'RUNNER_LABELS="self-hosted,kvm"' \
+  'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
+launch
+wait_for "$work/control/state" running
+[ "$(cat "$work/host-view-env")" = docker ] || fail "engine host view is $(cat "$work/host-view-env")"
 terminate
 
 # 5b.
@@ -169,6 +199,53 @@ config 'CI_PROVIDER="github"' "CACHE_ROOT=\"$work/cache\""
 launch
 wait_for "$work/control/state" running
 [ "$(cat "$work/history-env")" = "$work/cache/.controller/recommendations.history" ] || fail "history env is $(cat "$work/history-env")"
+terminate
+
+# 6b. a missing built-in runner image is built once before the start; a farm
+#     that pulls a remote image, or already has the built-in one, is not.
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(sed -n '1,2p' "$work/calls" | tr '\n' ' ')" = "build-image start " ] || fail "calls were $(tr '\n' ' ' <"$work/calls")"
+terminate
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 0 ] || fail "a remote-image farm built the built-in image"
+terminate
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"' 'RUNNER_MODE="pools"' \
+  'RUNNER_POOLS="v3|remote|build|unraid,build|1|1|2|1|4|16g|ghcr.io/example/runner:1;v3|local|build|unraid,local|1|1|2|1|4|16g|builtin"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 1 ] || fail "a pool on the built-in image did not build it"
+terminate
+# 6c. the /dev/kvm probe uses the controller's own image, found through Core's
+#     workload labels; without exactly one match the engine falls back.
+reset
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(cat "$work/probe-image-env")" = "sha256:$(printf '%064d' 9)" ] || fail "probe image env is $(cat "$work/probe-image-env")"
+terminate
+reset
+touch "$work/no-self"
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(cat "$work/probe-image-env")" = unset ] || fail "probe image set without a matching controller"
+grep -q "could not find this controller's image" "$work/log" || fail "no warning without a controller image"
+terminate
+reset
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 0 ] || fail "a present built-in image was rebuilt"
 terminate
 
 # 7.

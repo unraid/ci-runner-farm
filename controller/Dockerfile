@@ -26,6 +26,10 @@ RUN apt-get update \
       perl php-cli procps psmisc sed sqlite3 tini util-linux \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/libexec/ci-runner-farm/docker
+# buildx makes `docker build` use the daemon's BuildKit. Without it the CLI
+# falls back to the legacy builder, which runs each RUN step in a container
+# the docker wrapper cannot label for Core.
+COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 COPY controller/docker-wrapper.sh /usr/local/bin/docker
 COPY src/usr/local/emhttp/plugins/ci-runner-farm/include /usr/local/emhttp/plugins/ci-runner-farm/include
 COPY src/usr/local/emhttp/plugins/ci-runner-farm/default.cfg \

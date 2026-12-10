@@ -31,6 +31,8 @@ ENGINE="${CRF_CONTROLLER_ENGINE:-/usr/local/emhttp/plugins/ci-runner-farm/includ
 HOOK_SOURCE="${CRF_CONTROLLER_HOOK_SOURCE:-/usr/local/emhttp/plugins/ci-runner-farm/include/runner-job-cleanup.sh}"
 POLL_SECONDS="${CRF_CONTROLLER_POLL_SECONDS:-5}"
 DOCKER="${CRF_CONTROLLER_DOCKER:-docker}"
+# The engine's built-in GitHub runner image (BUILTIN_IMAGE in runner-farm.sh).
+BUILTIN_IMAGE="${CRF_CONTROLLER_BUILTIN_IMAGE:-ci-runner-farm-runner:latest}"
 LIFECYCLE_CHECK_EVERY="${CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY:-6}"   # polls; about 30 s
 RETRY_MIN_POLLS="${CRF_CONTROLLER_RETRY_MIN_POLLS:-6}"               # about 30 s
 RETRY_MAX_POLLS="${CRF_CONTROLLER_RETRY_MAX_POLLS:-120}"             # about 10 min
@@ -45,6 +47,9 @@ esac
 export CRF_CFGDIR CRF_RUNDIR CRF_CONTAINER_PARENT_LABEL
 # Core's broker grant has no NET_ADMIN, so the engine must not touch iptables.
 export CRF_FIREWALL=unmanaged
+# Nor /dev/kvm or the host cgroup tree: the engine learns about /dev/kvm from a
+# probe container and runner CPU time from Docker's stats API (U8-2942).
+export CRF_HOST_VIEW=docker
 CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
 
 state() {
@@ -86,22 +91,30 @@ cfg_value() {
   printf '%s' "$value"
 }
 
-# Engine settings this controller cannot honour yet, because Core's broker
-# grant gives no /dev/kvm, host cgroup tree, host Docker data root or firewall
-# access (Linear U8-2942), or because they would create containers without the
-# parent label. Refuse them by name instead of failing later with an engine
-# error that points elsewhere.
+# Engine settings this controller cannot honour yet. Refuse them by name
+# instead of failing later with an engine error that points elsewhere.
+# CPU_PINNING and the kvm label work through the Docker socket
+# (CRF_HOST_VIEW=docker). The rest stay refused until Core offers an API for
+# them (Linear U8-2942): STORAGE_START_GUARD measures the host Docker data root
+# (needs daemon-owned Docker storage facts), and NETWORK_ISOLATION=strict
+# writes host firewall rules (needs a Core firewall operation).
+# SHARE_DOCKER_SOCK and CI_PROVIDER=gitlab would create containers on the host
+# daemon without Core's parent label.
 unsupported() {
-  local found="" token
+  local found=""
   [ "$(cfg_value CI_PROVIDER)" = gitlab ] && found="$found CI_PROVIDER=gitlab"
   [ "$(cfg_value SHARE_DOCKER_SOCK)" = true ] && found="$found SHARE_DOCKER_SOCK"
   [ "$(cfg_value STORAGE_START_GUARD)" = true ] && found="$found STORAGE_START_GUARD"
-  [ "$(cfg_value CPU_PINNING)" = true ] && found="$found CPU_PINNING"
   [ "$(cfg_value NETWORK_ISOLATION)" = strict ] && found="$found NETWORK_ISOLATION=strict"
-  for token in $(printf '%s,%s' "$(cfg_value RUNNER_LABELS)" "$(cfg_value RUNNER_POOLS)" | tr ',|' '  '); do
-    [ "$token" = kvm ] && { found="$found kvm-label"; break; }
-  done
   printf '%s' "${found# }"
+}
+
+# Whether the farm runs the built-in runner image: the top-level
+# IMAGE_SOURCE, or any RUNNER_POOLS record whose image field is "builtin"
+# (pool_activate gives each pool its own image source).
+uses_builtin_image() {
+  [ "$(cfg_value IMAGE_SOURCE)" != remote ] && return 0
+  [[ "$(cfg_value RUNNER_POOLS)" =~ (^|[|;])[[:space:]]*builtin[[:space:]]*([|;]|$) ]]
 }
 
 # Runs one engine command in the background, so SIGTERM is handled at once,
@@ -135,6 +148,28 @@ stop_fleet() {
   while [ "$(request)" = stop ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
   exec "$0"
 }
+
+# The /dev/kvm probe runs from this controller's own image, which is small and
+# local (Core pulled it), instead of a runner image that can take most of a
+# minute to start. Core labels the workload container with the plugin and
+# workload ids; with host networking and a private cgroup namespace the
+# controller has no other reliable way to find itself. Without exactly one
+# match the engine falls back to the runner image.
+probe_image() {
+  local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids image
+  ids="$("$DOCKER" ps -q --no-trunc --filter "label=net.unraid.plugin.id=${owner%%/*}" \
+    --filter "label=net.unraid.plugin.workload.id=${owner#*/}" 2>/dev/null)" || return 1
+  [[ "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
+  image="$("$DOCKER" inspect -f '{{.Image}}' "$ids" 2>/dev/null)" || return 1
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$image"
+}
+if CRF_KVM_PROBE_IMAGE="$(probe_image)"; then
+  export CRF_KVM_PROBE_IMAGE
+else
+  unset CRF_KVM_PROBE_IMAGE
+  printf '%s controller: warning: could not find this controller'"'"'s image; the /dev/kvm probe uses the runner image\n' "$(date -u +%FT%TZ)"
+fi
 
 install -d -m 0700 -- "$CRF_CONTROL_DIR" "$CRF_RUNDIR" || { echo "cannot create runtime directories" >&2; exit 70; }
 
@@ -212,6 +247,15 @@ while :; do
       export CRF_HISTORY_FILE="$cache_root/.controller/recommendations.history"
     else
       printf '%s controller: warning: no usable CACHE_ROOT; recommendation history stays in RAM\n' "$(date -u +%FT%TZ)"
+    fi
+    # Unraid 7 builds the built-in runner image when the package installs and
+    # whenever Docker starts. Here nothing else does, so build it once when
+    # the farm uses it and it is missing; a failed build leaves the engine's
+    # own error ("not present locally") to explain the start failure.
+    if uses_builtin_image && ! "$DOCKER" image inspect "$BUILTIN_IMAGE" >/dev/null 2>&1; then
+      printf '%s controller: building the built-in runner image %s\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"
+      engine build-image \
+        || printf '%s controller: warning: building %s failed (see above)\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"
     fi
     if engine start; then
       state "running"
