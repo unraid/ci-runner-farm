@@ -149,6 +149,28 @@ stop_fleet() {
   exec "$0"
 }
 
+# The /dev/kvm probe runs from this controller's own image, which is small and
+# local (Core pulled it), instead of a runner image that can take most of a
+# minute to start. Core labels the workload container with the plugin and
+# workload ids; with host networking and a private cgroup namespace the
+# controller has no other reliable way to find itself. Without exactly one
+# match the engine falls back to the runner image.
+probe_image() {
+  local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids image
+  ids="$("$DOCKER" ps -q --no-trunc --filter "label=net.unraid.plugin.id=${owner%%/*}" \
+    --filter "label=net.unraid.plugin.workload.id=${owner#*/}" 2>/dev/null)" || return 1
+  [[ "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
+  image="$("$DOCKER" inspect -f '{{.Image}}' "$ids" 2>/dev/null)" || return 1
+  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$image"
+}
+if CRF_KVM_PROBE_IMAGE="$(probe_image)"; then
+  export CRF_KVM_PROBE_IMAGE
+else
+  unset CRF_KVM_PROBE_IMAGE
+  printf '%s controller: warning: could not find this controller'"'"'s image; the /dev/kvm probe uses the runner image\n' "$(date -u +%FT%TZ)"
+fi
+
 install -d -m 0700 -- "$CRF_CONTROL_DIR" "$CRF_RUNDIR" || { echo "cannot create runtime directories" >&2; exit 70; }
 
 on_term() {

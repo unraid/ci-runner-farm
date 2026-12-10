@@ -88,7 +88,7 @@ github_kvm_gid() {
 
 # Seconds a /dev/kvm probe container may take, and how long a failed probe's
 # result is reused before the next call probes again.
-CRF_KVM_PROBE_TIMEOUT="${CRF_KVM_PROBE_TIMEOUT:-30}"
+CRF_KVM_PROBE_TIMEOUT="${CRF_KVM_PROBE_TIMEOUT:-120}"
 CRF_KVM_PROBE_RETRY="${CRF_KVM_PROBE_RETRY:-60}"
 # How long a successful probe is trusted before the next call probes again, so
 # a device that disappears or changes group is noticed by a long-lived daemon.
@@ -133,10 +133,14 @@ github_kvm_probe_record() {
 # one. A missing image is reported without probing or caching.
 github_kvm_gid_docker() {
   local image="${1:-}" cache line at cached_image status value now out rc mode gid name reason kind errfile
+  # The controller names its own small image (CRF_KVM_PROBE_IMAGE). A runner
+  # image can be tens of GB and take most of a minute to create a container
+  # from, so it is only the fallback.
+  [ -z "${CRF_KVM_PROBE_IMAGE:-}" ] || image="$CRF_KVM_PROBE_IMAGE"
   if [ -z "$image" ]; then
-    image="$(effective_image 2>/dev/null)" || { echo "no runner image to probe /dev/kvm with" >&2; return 1; }
+    image="$(effective_image 2>/dev/null)" || { echo "no image to probe /dev/kvm with" >&2; return 1; }
   fi
-  image_ref_is_safe "$image" || { echo "the runner image reference is not safe to probe with" >&2; return 1; }
+  image_ref_is_safe "$image" || { echo "the probe image reference is not safe to probe with" >&2; return 1; }
   cache="$(github_kvm_probe_cache)"
   now="$(date +%s)"
   if [ -f "$cache" ]; then
@@ -158,7 +162,7 @@ github_kvm_gid_docker() {
     fi
   fi
   if ! docker image inspect "$image" >/dev/null 2>&1; then
-    printf 'the runner image %s is not present locally to probe /dev/kvm with\n' "$image" >&2
+    printf 'the image %s is not present locally to probe /dev/kvm with\n' "$image" >&2
     return 1
   fi
   errfile="$(mktemp "$RUNDIR/kvm-probe-stderr.XXXXXX" 2>/dev/null)" \

@@ -73,15 +73,18 @@ and the host PID namespace, but no `/dev/kvm` and a private cgroup namespace
   probe container, `docker run --rm --pull=never --network=none --device
   /dev/kvm --label net.unraid.ci-runner-farm.role=kvm-probe --entrypoint stat
   <runner image> -c '%a %g' /dev/kvm`, bounded by `CRF_KVM_PROBE_TIMEOUT`
-  (30 s, then killed 5 s later; a timed-out or killed probe container is
+  (120 s, then killed 5 s later; a timed-out or killed probe container is
   removed). Docker creates the device node with the host device's mode and
   group, so the Unraid 7 rule applies: `/dev/kvm` must be group read-write,
   and runners get its group with `--group-add`.
-  - **Image.** The probe uses the runner image, which is local because it is
-    the image about to start, so **a runner image must provide `stat`**
-    (coreutils; the built-in and published runner images do). The controller
-    cannot reliably name its own image: with host networking and a private
-    cgroup namespace it has no container id to look itself up by.
+  - **Image.** The controller finds its own image through Core's workload
+    labels (`net.unraid.plugin.id`, `net.unraid.plugin.workload.id`) and
+    passes it as `CRF_KVM_PROBE_IMAGE`. It is small and already local, and it
+    ships `stat`. A runner image can be tens of GB: on a test guest, creating
+    a container from the 34 GB built-in runner image took about 40 s, longer
+    than any reasonable probe timeout. Without exactly one match, the probe
+    falls back to the runner image, which must then provide `stat`; the
+    timeout (`CRF_KVM_PROBE_TIMEOUT`, 120 s) allows for that.
   - **Labels.** The probe carries no `net.unraid.ci-runner-farm.managed`
     label, so the engine never treats it as a runner (the docker wrapper still
     adds Core's parent label).

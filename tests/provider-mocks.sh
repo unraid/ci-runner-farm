@@ -242,6 +242,13 @@ FAKE
     || fail "a new engine process did not get the KVM group"
   [ "$(probe_runs)" = 1 ] || fail "a new engine process did not probe KVM"
 
+  # The controller's own image, when named, replaces the runner image.
+  kvm_reset
+  printf '660 108\n' > "$tmp/kvm-probe-out"
+  [ "$(CRF_KVM_PROBE_IMAGE=sha256:abc github_kvm_gid "$(builtin_image)" 2>/dev/null)" = 108 ] || fail "probe with the controller image failed"
+  grep -qx 'sha256:abc' "$KVM_DOCKER_LOG" || fail "the probe did not use CRF_KVM_PROBE_IMAGE"
+  if awk 'BEGIN { RS = "--\n" } /^run\n/' "$KVM_DOCKER_LOG" | grep -qxF "$(builtin_image)"; then fail "the probe used the runner image although CRF_KVM_PROBE_IMAGE was set"; fi
+
   # Failures keep the host-mode error and add the probe's reason.
   expect_kvm_failure() { # reason
     : > "$KVM_DOCKER_LOG"; rm -f "$CRF_RUNDIR"/kvm-probe.*
@@ -261,7 +268,7 @@ FAKE
   expect_kvm_failure 'the /dev/kvm probe printed an unexpected result'
   kvm_reset
   touch "$tmp/kvm-no-image"
-  expect_kvm_failure "the runner image $(builtin_image) is not present locally to probe /dev/kvm with"
+  expect_kvm_failure "the image $(builtin_image) is not present locally to probe /dev/kvm with"
   [ "$(probe_runs)" = 0 ] || fail "KVM was probed without a local runner image"
   kvm_reset
   touch "$tmp/kvm-probe-sleep"

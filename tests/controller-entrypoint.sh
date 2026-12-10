@@ -33,6 +33,7 @@ case "\$1" in
   start)
     printf '%s\n' "\${CRF_HISTORY_FILE:-unset}" >"$work/history-env"
     printf '%s\n' "\${CRF_HOST_VIEW:-unset}" >"$work/host-view-env"
+    printf '%s\n' "\${CRF_KVM_PROBE_IMAGE:-unset}" >"$work/probe-image-env"
     exit "\$(cat "$work/start-rc" 2>/dev/null || echo 0)" ;;
   lifecycle-status) cat "$work/lifecycle" 2>/dev/null || echo "running (pid 1)" ;;
   lifecycle-start) [ -e "$work/lifecycle-start-fixes" ] && echo "running (pid 2)" >"$work/lifecycle" ;;
@@ -42,6 +43,11 @@ ENGINE
 cat >"$work/docker" <<DOCKER
 #!/bin/sh
 if [ "\$1 \$2" = "image inspect" ]; then [ ! -e "$work/no-builtin-image" ]; exit; fi
+case "\$*" in
+  "ps -q --no-trunc --filter label=net.unraid.plugin.id=ci-runner-farm --filter label=net.unraid.plugin.workload.id=controller")
+    [ -e "$work/no-self" ] || printf '%064d\n' 7; exit 0 ;;
+  "inspect -f {{.Image}} "*) printf 'sha256:%064d\n' 9; exit 0 ;;
+esac
 cat "$work/managed" 2>/dev/null || true
 DOCKER
 chmod +x "$work/engine" "$work/hook.sh" "$work/docker"
@@ -74,7 +80,7 @@ launch() {
 terminate() { kill -TERM "$pid"; wait "$pid" || true; pid=""; }
 reset() {
   rm -rf -- "$work/config" "$work/control" "$work/run" "$work/calls" "$work/start-rc" \
-    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image"
+    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image" "$work/no-self" "$work/probe-image-env"
   mkdir -p "$work/config"
 }
 config() { printf '%s\n' "$@" >"$work/config/ci-runner-farm.cfg"; }
@@ -218,6 +224,22 @@ config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"' 'RUNNER_MODE="pools"' \
 launch
 wait_for "$work/control/state" running
 [ "$(count build-image)" = 1 ] || fail "a pool on the built-in image did not build it"
+terminate
+# 6c. the /dev/kvm probe uses the controller's own image, found through Core's
+#     workload labels; without exactly one match the engine falls back.
+reset
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(cat "$work/probe-image-env")" = "sha256:$(printf '%064d' 9)" ] || fail "probe image env is $(cat "$work/probe-image-env")"
+terminate
+reset
+touch "$work/no-self"
+config 'CI_PROVIDER="github"'
+launch
+wait_for "$work/control/state" running
+[ "$(cat "$work/probe-image-env")" = unset ] || fail "probe image set without a matching controller"
+grep -q "could not find this controller's image" "$work/log" || fail "no warning without a controller image"
 terminate
 reset
 config 'CI_PROVIDER="github"'
