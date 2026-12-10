@@ -73,16 +73,29 @@ and the host PID namespace, but no `/dev/kvm` and a private cgroup namespace
   probe container, `docker run --rm --pull=never --network=none --device
   /dev/kvm --label net.unraid.ci-runner-farm.role=kvm-probe --entrypoint stat
   <runner image> -c '%a %g' /dev/kvm`, bounded by `CRF_KVM_PROBE_TIMEOUT`
-  (30 s). Docker creates the device node with the host device's mode and
+  (30 s, then killed 5 s later; a timed-out or killed probe container is
+  removed). Docker creates the device node with the host device's mode and
   group, so the Unraid 7 rule applies: `/dev/kvm` must be group read-write,
-  and runners get its group with `--group-add`. The probe uses the runner
-  image, which is local because it is the image about to start, and carries
-  no `net.unraid.ci-runner-farm.managed` label, so the engine never treats it
-  as a runner (the docker wrapper still adds Core's parent label). Each
-  engine process keeps a success for its life, so a start probes once however
-  many runners it creates; a failure is retried after `CRF_KVM_PROBE_RETRY`
-  (60 s). A failure stops the runner with `runner label kvm requires
-  group-writable /dev/kvm (<probe reason>)`.
+  and runners get its group with `--group-add`.
+  - **Image.** The probe uses the runner image, which is local because it is
+    the image about to start, so **a runner image must provide `stat`**
+    (coreutils; the built-in and published runner images do). The controller
+    cannot reliably name its own image: with host networking and a private
+    cgroup namespace it has no container id to look itself up by.
+  - **Labels.** The probe carries no `net.unraid.ci-runner-farm.managed`
+    label, so the engine never treats it as a runner (the docker wrapper still
+    adds Core's parent label).
+  - **Caching.** A success is reused for `CRF_KVM_PROBE_TTL` (10 minutes) in
+    an engine process, so a start probes once however many runners it
+    creates, and a long-lived daemon still notices a changed device. A failure
+    is reused for `CRF_KVM_PROBE_RETRY` (60 s). A failure stops the runner
+    with `runner label kvm requires group-writable /dev/kvm (<probe reason>)`.
+  - **Fingerprint.** When the host has no usable `/dev/kvm` (Docker reports no
+    such device, or it is not group read-write), the config fingerprint reads
+    `missing`, as Unraid 7's host check does. When only the probe itself
+    failed (timeout, Docker error, missing image), the fingerprint keeps the
+    last group a probe saw (`$RUNDIR/kvm-gid.last`, replaced atomically), so
+    healthy kvm runners are not recycled.
 - **CPU pinning.** Load-aware placement needs each runner's CPU time. The
   engine reads `cpu_stats.cpu_usage.total_usage` from the Docker Engine API
   (`GET /containers/<id>/stats?stream=false&one-shot=true` with `curl

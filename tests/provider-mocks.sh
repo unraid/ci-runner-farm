@@ -200,6 +200,7 @@ case "\$1 \${2:-}" in
   'image inspect') [ ! -e "$tmp/kvm-no-image" ] ;;
   'run '*)
     [ ! -e "$tmp/kvm-probe-sleep" ] || sleep 5
+    if [ -e "$tmp/kvm-probe-ignore-term" ]; then trap '' TERM; sleep 30; fi
     cat "$tmp/kvm-probe-err" >&2 2>/dev/null
     cat "$tmp/kvm-probe-out" 2>/dev/null
     exit "\$(cat "$tmp/kvm-probe-rc" 2>/dev/null || echo 0)" ;;
@@ -210,7 +211,7 @@ FAKE
   chmod +x "$fakebin/docker"
   PATH="$fakebin:$PATH"
   probe_runs() { grep -cx 'run' "$KVM_DOCKER_LOG" 2>/dev/null || true; }
-  kvm_reset() { rm -f "$CRF_RUNDIR"/kvm-probe.* "$CRF_RUNDIR/kvm-gid.last" "$tmp"/kvm-probe-* "$tmp/kvm-no-image"; : > "$KVM_DOCKER_LOG"; }
+  kvm_reset() { rm -f "$CRF_RUNDIR"/kvm-probe.* "$CRF_RUNDIR/kvm-gid.last" "$tmp"/kvm-probe-* "$tmp/kvm-no-image" "$tmp/kvm-probe-ignore-term"; : > "$KVM_DOCKER_LOG"; }
 
   # Success: the group is passed to the runner, and one probe serves the
   # whole engine process (fingerprints and every later runner reuse it).
@@ -266,6 +267,14 @@ FAKE
   touch "$tmp/kvm-probe-sleep"
   CRF_KVM_PROBE_TIMEOUT=1 expect_kvm_failure 'the /dev/kvm probe container did not finish within 1s'
   grep -qx 'rm' "$KVM_DOCKER_LOG" || fail "a timed-out KVM probe was not removed"
+  # A docker CLI that ignores TERM is killed (exit 137) and its container
+  # removed, within the timeout plus the kill grace.
+  kvm_reset
+  touch "$tmp/kvm-probe-ignore-term"
+  started=$SECONDS
+  CRF_KVM_PROBE_TIMEOUT=1 expect_kvm_failure 'the /dev/kvm probe container did not finish within 1s'
+  [ $((SECONDS - started)) -lt 15 ] || fail "a KVM probe that ignores TERM was not killed"
+  grep -qx 'rm' "$KVM_DOCKER_LOG" || fail "a killed KVM probe was not removed"
   # A failure is reused briefly, then probed again; a success is then kept.
   kvm_reset
   printf '600 0\n' > "$tmp/kvm-probe-out"
@@ -275,6 +284,13 @@ FAKE
   [ "$(probe_runs)" = 1 ] || fail "a recent KVM probe failure was probed again"
   [ "$(CRF_KVM_PROBE_RETRY=0 github_kvm_gid 2>/dev/null)" = 108 ] || fail "an old KVM probe failure was not probed again"
   [ "$(github_kvm_gid 2>/dev/null)" = 108 ] && [ "$(probe_runs)" = 2 ] || fail "a KVM probe success was not kept"
+  # A success is trusted only for CRF_KVM_PROBE_TTL seconds.
+  [ "$(CRF_KVM_PROBE_TTL=0 github_kvm_gid 2>/dev/null)" = 108 ] && [ "$(probe_runs)" = 3 ] \
+    || fail "an expired KVM probe success was not probed again"
+  # The last group is replaced atomically (a new file), never rewritten in place.
+  inode_before="$(stat -c %i "$CRF_RUNDIR/kvm-gid.last")"
+  [ "$(CRF_KVM_PROBE_TTL=0 github_kvm_gid 2>/dev/null)" = 108 ] || fail "KVM re-probe failed"
+  [ "$(stat -c %i "$CRF_RUNDIR/kvm-gid.last")" != "$inode_before" ] || fail "kvm-gid.last was rewritten in place"
   # After a success, a transient probe failure (in this or a later engine
   # process) keeps the fingerprint, so healthy kvm runners are not recycled.
   kvm_reset
@@ -283,6 +299,19 @@ FAKE
   rm -f "$CRF_RUNDIR"/kvm-probe.* "$tmp"/kvm-probe-*
   echo 125 > "$tmp/kvm-probe-rc"
   [ "$(crf_confgen)" = "$kvm_confgen" ] || fail "a transient KVM probe failure changed the fingerprint"
+  # A device that is really missing or not group read-write reads "missing",
+  # as on Unraid 7, even after an earlier success.
+  host_missing_confgen="$(CRF_HOST_VIEW=host; github_kvm_gid() { return 1; }; crf_confgen)"
+  rm -f "$CRF_RUNDIR"/kvm-probe.* "$tmp"/kvm-probe-*
+  printf '%s\n' 'docker: Error response from daemon: error gathering device information while adding custom device "/dev/kvm": no such file or directory.' > "$tmp/kvm-probe-err"
+  echo 125 > "$tmp/kvm-probe-rc"
+  [ "$(crf_confgen)" = "$host_missing_confgen" ] || fail "a missing /dev/kvm kept the last group in the fingerprint"
+  [ ! -e "$CRF_RUNDIR/kvm-gid.last" ] || fail "a missing /dev/kvm kept kvm-gid.last"
+  kvm_reset
+  printf '660 108\n' > "$tmp/kvm-probe-out"; github_kvm_gid >/dev/null 2>&1
+  rm -f "$CRF_RUNDIR"/kvm-probe.* "$tmp"/kvm-probe-*
+  printf '600 0\n' > "$tmp/kvm-probe-out"
+  [ "$(crf_confgen)" = "$host_missing_confgen" ] || fail "a non-group-writable /dev/kvm kept the last group in the fingerprint"
   # With no successful probe ever, a failed probe gives the same fingerprint
   # as a missing host device.
   kvm_reset
