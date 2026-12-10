@@ -212,6 +212,14 @@ wait_for "$work/control/state" running
 [ "$(count build-image)" = 0 ] || fail "a remote-image farm built the built-in image"
 terminate
 reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"' 'RUNNER_MODE="pools"' \
+  'RUNNER_POOLS="v3|remote|build|unraid,build|1|1|2|1|4|16g|ghcr.io/example/runner:1;v3|local|build|unraid,local|1|1|2|1|4|16g|builtin"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 1 ] || fail "a pool on the built-in image did not build it"
+terminate
+reset
 config 'CI_PROVIDER="github"'
 launch
 wait_for "$work/control/state" running

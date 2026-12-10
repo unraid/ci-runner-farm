@@ -200,7 +200,7 @@ case "\$1 \${2:-}" in
   'image inspect') [ ! -e "$tmp/kvm-no-image" ] ;;
   'run '*)
     [ ! -e "$tmp/kvm-probe-sleep" ] || sleep 5
-    if [ -e "$tmp/kvm-probe-ignore-term" ]; then trap '' TERM; sleep 30; fi
+    if [ -e "$tmp/kvm-probe-ignore-term" ]; then trap '' TERM; exec sleep 30; fi
     cat "$tmp/kvm-probe-err" >&2 2>/dev/null
     cat "$tmp/kvm-probe-out" 2>/dev/null
     exit "\$(cat "$tmp/kvm-probe-rc" 2>/dev/null || echo 0)" ;;

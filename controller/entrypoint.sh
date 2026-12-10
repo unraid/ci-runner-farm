@@ -109,6 +109,14 @@ unsupported() {
   printf '%s' "${found# }"
 }
 
+# Whether the farm runs the built-in runner image: the top-level
+# IMAGE_SOURCE, or any RUNNER_POOLS record whose image field is "builtin"
+# (pool_activate gives each pool its own image source).
+uses_builtin_image() {
+  [ "$(cfg_value IMAGE_SOURCE)" != remote ] && return 0
+  [[ "$(cfg_value RUNNER_POOLS)" =~ (^|[|;])[[:space:]]*builtin[[:space:]]*([|;]|$) ]]
+}
+
 # Runs one engine command in the background, so SIGTERM is handled at once,
 # and keeps the heartbeat fresh while it runs (a start can pull images and a
 # stop can take minutes).
@@ -222,8 +230,7 @@ while :; do
     # whenever Docker starts. Here nothing else does, so build it once when
     # the farm uses it and it is missing; a failed build leaves the engine's
     # own error ("not present locally") to explain the start failure.
-    if [ "$(cfg_value IMAGE_SOURCE)" != remote ] \
-      && ! "$DOCKER" image inspect "$BUILTIN_IMAGE" >/dev/null 2>&1; then
+    if uses_builtin_image && ! "$DOCKER" image inspect "$BUILTIN_IMAGE" >/dev/null 2>&1; then
       printf '%s controller: building the built-in runner image %s\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"
       engine build-image \
         || printf '%s controller: warning: building %s failed (see above)\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"

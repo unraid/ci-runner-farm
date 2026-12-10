@@ -175,7 +175,7 @@ github_kvm_gid_docker() {
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     # timeout sent TERM (124) or, after -k, KILL (137). A docker CLI killed
     # between create and start can leave the container behind.
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    timeout -k 5 "$CRF_KVM_PROBE_TIMEOUT" docker rm -f "$name" >/dev/null 2>&1 || true
     reason="the /dev/kvm probe container did not finish within ${CRF_KVM_PROBE_TIMEOUT}s"
   elif [ "$rc" -ne 0 ]; then
     out="$(tr -cd '[:print:]\n' < "$errfile" | grep -m1 . | cut -c1-200)"
