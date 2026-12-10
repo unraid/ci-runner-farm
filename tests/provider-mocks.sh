@@ -262,6 +262,12 @@ FAKE
     # shellcheck disable=SC2329  # the stub is called through crf_confgen
     expected="$(github_kvm_gid() { echo 108; }; crf_confgen)"
     [ "$label" = "$expected" ] || fail "the runner fingerprint used a different KVM group than its arguments"
+    # Host mode never reads the captured group: a stray value changes nothing.
+    # shellcheck disable=SC2329  # the stub is called through crf_confgen
+    host_a="$(CRF_HOST_VIEW=host; github_kvm_gid() { echo 108; }; crf_confgen)"
+    # shellcheck disable=SC2329
+    host_b="$(CRF_HOST_VIEW=host; GITHUB_BUILD_KVM_GID=999; github_kvm_gid() { echo 108; }; crf_confgen)"
+    [ "$host_a" = "$host_b" ] || fail "host mode read GITHUB_BUILD_KVM_GID"
     clear_args_tmpdir || true
   ) || exit 1
 

@@ -297,7 +297,7 @@ github_confgen() {
   case ",$RUNNER_LABELS," in
     *,kvm,*)
       local kvm_rc=0
-      if [ -n "${GITHUB_BUILD_KVM_GID:-}" ]; then
+      if [ -n "${GITHUB_BUILD_KVM_GID:-}" ] && crf_host_view_docker; then
         # github_build_args already read the group for this runner; label it
         # with the same one it passes, even if the probe cache expires between
         # the two reads.

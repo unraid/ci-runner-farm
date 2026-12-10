@@ -212,10 +212,18 @@ wait_for "$work/control/state" running
 terminate
 reset
 touch "$work/no-builtin-image"
-config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"'
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"' 'IMAGE="ghcr.io/example/runner:1"'
 launch
 wait_for "$work/control/state" running
 [ "$(count build-image)" = 0 ] || fail "a remote-image farm built the built-in image"
+terminate
+# A remote source with no IMAGE runs the built-in image, so it is built.
+reset
+touch "$work/no-builtin-image"
+config 'CI_PROVIDER="github"' 'IMAGE_SOURCE="remote"'
+launch
+wait_for "$work/control/state" running
+[ "$(count build-image)" = 1 ] || fail "a remote source without IMAGE did not build the built-in image"
 terminate
 reset
 touch "$work/no-builtin-image"

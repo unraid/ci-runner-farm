@@ -120,7 +120,9 @@ uses_builtin_image() {
       | awk -F'|' '{ v = $11; gsub(/^[ \t]+|[ \t]+$/, "", v); if (v == "builtin") found = 1 }
                    END { exit !found }'
   else
-    [ "$(cfg_value IMAGE_SOURCE)" != remote ]
+    # effective_image also uses the built-in image when the source is remote
+    # but IMAGE is empty.
+    [ "$(cfg_value IMAGE_SOURCE)" != remote ] || [ -z "$(cfg_value IMAGE)" ]
   fi
 }
 
