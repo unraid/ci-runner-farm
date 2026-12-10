@@ -113,8 +113,15 @@ unsupported() {
 # IMAGE_SOURCE, or any RUNNER_POOLS record whose image field is "builtin"
 # (pool_activate gives each pool its own image source).
 uses_builtin_image() {
-  [ "$(cfg_value IMAGE_SOURCE)" != remote ] && return 0
-  [[ "$(cfg_value RUNNER_POOLS)" =~ (^|[|;])[[:space:]]*builtin[[:space:]]*([|;]|$) ]]
+  if [ "$(cfg_value RUNNER_MODE)" = pools ]; then
+    # V3 records: v3|id|routing|labels|fixed|min|max|idle|cpus|memory|image.
+    # Only the image field counts (a pool may be named "builtin").
+    printf '%s\n' "$(cfg_value RUNNER_POOLS)" | tr ';' '\n' \
+      | awk -F'|' '{ v = $11; gsub(/^[ \t]+|[ \t]+$/, "", v); if (v == "builtin") found = 1 }
+                   END { exit !found }'
+  else
+    [ "$(cfg_value IMAGE_SOURCE)" != remote ]
+  fi
 }
 
 # Runs one engine command in the background, so SIGTERM is handled at once,
@@ -157,10 +164,10 @@ stop_fleet() {
 # match the engine falls back to the runner image.
 probe_image() {
   local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids image
-  ids="$("$DOCKER" ps -q --no-trunc --filter "label=net.unraid.plugin.id=${owner%%/*}" \
+  ids="$(timeout -k 2 10 "$DOCKER" ps -q --no-trunc --filter "label=net.unraid.plugin.id=${owner%%/*}" \
     --filter "label=net.unraid.plugin.workload.id=${owner#*/}" 2>/dev/null)" || return 1
   [[ "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
-  image="$("$DOCKER" inspect -f '{{.Image}}' "$ids" 2>/dev/null)" || return 1
+  image="$(timeout -k 2 10 "$DOCKER" inspect -f '{{.Image}}' "$ids" 2>/dev/null)" || return 1
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "$image"
 }
