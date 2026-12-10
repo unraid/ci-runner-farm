@@ -461,6 +461,28 @@ log()  { echo "[ci-runner-farm] $*"; }
 err()  { echo "[ci-runner-farm] ERROR: $*" >&2; }
 host() { hostname -s; }
 
+# CRF_HOST_VIEW selects how the engine learns host facts (Linear U8-2942):
+#   host    (default) reads them directly: /dev/kvm, and runner CPU time from
+#           the host cgroup tree. The Unraid 7 package runs this way.
+#   docker  learns them only through the Docker socket. The Unraid 8 controller
+#           (controller/entrypoint.sh) sets it: Core's broker grant gives that
+#           container no /dev/kvm and a private cgroup namespace. /dev/kvm is
+#           probed in a short-lived container (github_kvm_gid), and runner CPU
+#           time comes from the Docker Engine API stats endpoint
+#           (crf_cpu_usage_now).
+# Any other value is treated as host.
+crf_host_view_docker() { [ "${CRF_HOST_VIEW:-host}" = docker ]; }
+
+# The Unix socket path the docker CLI uses: DOCKER_HOST when it names a unix://
+# socket, else Docker's default. Fails for a TCP or SSH DOCKER_HOST.
+crf_docker_socket() {
+  local docker_host="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+  case "$docker_host" in
+    unix:///?*) printf '%s\n' "${docker_host#unix://}" ;;
+    *) return 1 ;;
+  esac
+}
+
 # Resolve the IPv4 address used by this Unraid host for its default route. The
 # runner receives it under a fixed /etc/hosts alias, so colocated services can
 # be reached without putting one farm's machine address into repository config.

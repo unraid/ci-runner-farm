@@ -72,13 +72,129 @@ github_stop_cleanup() { return 0; }
 github_docker_stopping_timeout() { echo 0; }
 github_docker_stopping() { return 0; }
 
+# Print the numeric group of a group-writable /dev/kvm. With
+# CRF_HOST_VIEW=docker the engine cannot see /dev/kvm, so it asks Docker
+# instead (github_kvm_gid_docker), probing with image $1 (default: the
+# effective runner image) and printing the reason for a failure on stderr.
 github_kvm_gid() {
   local mode
+  if crf_host_view_docker; then github_kvm_gid_docker "${1:-}"; return; fi
   [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] || return 1
   mode="$(stat -c '%a' /dev/kvm)" || return 1
   [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
   (( (8#$mode & 0060) == 0060 )) || return 1
   stat -c '%g' /dev/kvm
+}
+
+# Seconds a /dev/kvm probe container may take, and how long a failed probe's
+# result is reused before the next call probes again.
+CRF_KVM_PROBE_TIMEOUT="${CRF_KVM_PROBE_TIMEOUT:-30}"
+CRF_KVM_PROBE_RETRY="${CRF_KVM_PROBE_RETRY:-60}"
+
+# The probe cache of this engine process. Command substitutions share $$, so
+# every runner a start creates reuses one probe. The process start time, when
+# /proc has it, keeps a later process that reuses the PID from reading it.
+github_kvm_probe_cache() {
+  local stat start="" fields=()
+  if IFS= read -r stat < "/proc/$$/stat" 2>/dev/null; then
+    read -r -a fields <<< "${stat##*) }"
+    start="${fields[19]:-}"
+  fi
+  printf '%s/kvm-probe.%s.%s\n' "$RUNDIR" "$$" "$start"
+}
+
+# Record one probe result ("ok <gid>" or "fail <reason>") for image $2 in cache
+# $1, and drop the caches of engine processes that have exited.
+github_kvm_probe_record() {
+  local cache="$1" image="$2" result="$3" file pid
+  if [ -d /proc/self ]; then
+    for file in "$RUNDIR"/kvm-probe.*; do
+      [ -f "$file" ] && [ "$file" != "$cache" ] || continue
+      pid="${file#"$RUNDIR"/kvm-probe.}"; pid="${pid%%.*}"
+      [[ "$pid" =~ ^[0-9]{1,10}$ ]] && [ ! -d "/proc/$pid" ] && rm -f -- "$file"
+    done
+  fi
+  printf '%s %s %s\n' "$(date +%s)" "$image" "$result" >> "$cache" 2>/dev/null || true
+}
+
+# The controller's view of /dev/kvm. Docker creates a passed-through device
+# node with the host device's mode, owner and group, so a short-lived container
+# given --device /dev/kvm reports exactly what a runner would get, and the
+# Unraid 7 group-writable rule applies unchanged. The probe uses the runner
+# image (already local: it is the image about to be started, and runner
+# images ship stat for their KVM health check), never pulls, has no network,
+# and does not carry MANAGED_LABEL, so the engine never treats it as a runner.
+# A success is kept for the life of the engine process, so one start probes
+# once however many runners it creates; a failure is reused for
+# CRF_KVM_PROBE_RETRY seconds, so a long-lived daemon recovers from a transient
+# one. A missing image is reported without probing or caching.
+github_kvm_gid_docker() {
+  local image="${1:-}" cache line at cached_image status value now out rc mode gid name reason errfile
+  if [ -z "$image" ]; then
+    image="$(effective_image 2>/dev/null)" || { echo "no runner image to probe /dev/kvm with" >&2; return 1; }
+  fi
+  image_ref_is_safe "$image" || { echo "the runner image reference is not safe to probe with" >&2; return 1; }
+  cache="$(github_kvm_probe_cache)"
+  now="$(date +%s)"
+  if [ -f "$cache" ]; then
+    line="$(awk -v image="$image" '$2 == image { last = $0 } END { if (last != "") print last }' "$cache" 2>/dev/null)"
+    read -r at cached_image status value <<< "$line"
+    if [ "$cached_image" = "$image" ] && [[ "$at" =~ ^[0-9]{1,12}$ ]]; then
+      case "$status" in
+        ok) [[ "$value" =~ ^[0-9]{1,10}$ ]] && { printf '%s\n' "$value"; return 0; } ;;
+        fail)
+          if [ $((now - at)) -lt "$CRF_KVM_PROBE_RETRY" ]; then
+            printf '%s\n' "$value" >&2; return 1
+          fi ;;
+      esac
+    fi
+  fi
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    printf 'the runner image %s is not present locally to probe /dev/kvm with\n' "$image" >&2
+    return 1
+  fi
+  errfile="$(mktemp "$RUNDIR/kvm-probe-stderr.XXXXXX" 2>/dev/null)" \
+    || { echo "could not create a temporary file for the /dev/kvm probe" >&2; return 1; }
+  name="ci-runner-farm-kvm-probe-$$-${RANDOM}"
+  out="$(timeout "$CRF_KVM_PROBE_TIMEOUT" docker run --rm --pull=never --network=none \
+    --name "$name" --device /dev/kvm --label "net.unraid.ci-runner-farm.role=kvm-probe" \
+    --entrypoint stat "$image" -c '%a %g' /dev/kvm 2>"$errfile")"
+  rc=$?
+  reason=""
+  if [ "$rc" -eq 124 ]; then
+    # A docker CLI killed between create and start can leave the container.
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    reason="the /dev/kvm probe container did not finish within ${CRF_KVM_PROBE_TIMEOUT}s"
+  elif [ "$rc" -ne 0 ]; then
+    out="$(tr -cd '[:print:]\n' < "$errfile" | grep -m1 . | cut -c1-200)"
+    reason="the /dev/kvm probe container failed: ${out:-exit status $rc}"
+  elif ! [[ "$out" =~ ^([0-7]{3,4})\ ([0-9]{1,10})$ ]]; then
+    reason="the /dev/kvm probe printed an unexpected result"
+  else
+    mode="${BASH_REMATCH[1]}"; gid="${BASH_REMATCH[2]}"
+    (( (8#$mode & 0060) == 0060 )) || reason="/dev/kvm has mode $mode, which is not group read-write"
+  fi
+  rm -f -- "$errfile"
+  if [ -n "$reason" ]; then
+    github_kvm_probe_record "$cache" "$image" "fail $reason"
+    printf '%s\n' "$reason" >&2
+    return 1
+  fi
+  github_kvm_probe_record "$cache" "$image" "ok $gid"
+  # The last group a probe saw, for the config fingerprint when a later probe
+  # fails transiently (github_kvm_last_gid).
+  printf '%s\n' "$gid" > "$RUNDIR/kvm-gid.last" 2>/dev/null || true
+  printf '%s\n' "$gid"
+}
+
+# The group the last successful /dev/kvm probe saw, from any engine process
+# since the runtime directory was created. A kvm runner exists only after a
+# probe succeeded, so this keeps a transient probe failure from changing the
+# config fingerprint and recycling healthy kvm runners.
+github_kvm_last_gid() {
+  local gid=""
+  [ -f "$RUNDIR/kvm-gid.last" ] && IFS= read -r gid < "$RUNDIR/kvm-gid.last" 2>/dev/null
+  [[ "$gid" =~ ^[0-9]{1,10}$ ]] && printf '%s\n' "$gid"
 }
 
 # CPU pinning applies to a slot only when it is enabled and the slot has a
@@ -150,6 +266,9 @@ github_confgen() {
   case ",$RUNNER_LABELS," in
     *,kvm,*)
       kvm_gid="$(github_kvm_gid 2>/dev/null || true)"
+      if [ -z "$kvm_gid" ] && crf_host_view_docker; then
+        kvm_gid="$(github_kvm_last_gid || true)"
+      fi
       runtime_salt="${runtime_salt}-kvm-routing-role-v1-${kvm_gid:-missing}"
       ;;
   esac
@@ -1046,8 +1165,20 @@ github_build_args() {
     || { err "could not resolve this farm host's local service address"; return 1; }
   case ",$RUNNER_LABELS," in
     *,kvm,*)
-      kvm_gid="$(github_kvm_gid 2>/dev/null)" \
-        || { err "runner label kvm requires group-writable /dev/kvm"; return 1; }
+      if crf_host_view_docker; then
+        # The Docker probe prints only the group on success and only its
+        # reason (on stderr) on failure; keep that reason in the error.
+        local kvm_out
+        if ! kvm_out="$(github_kvm_gid "$image" 2>&1)" || ! [[ "$kvm_out" =~ ^[0-9]{1,10}$ ]]; then
+          kvm_out="${kvm_out%%$'\n'*}"
+          err "runner label kvm requires group-writable /dev/kvm${kvm_out:+ ($kvm_out)}"
+          return 1
+        fi
+        kvm_gid="$kvm_out"
+      else
+        kvm_gid="$(github_kvm_gid 2>/dev/null)" \
+          || { err "runner label kvm requires group-writable /dev/kvm"; return 1; }
+      fi
       ;;
   esac
   local registration_labels="$RUNNER_LABELS" runner_name

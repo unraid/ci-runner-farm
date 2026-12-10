@@ -417,6 +417,89 @@ place 4 ci-runner-build-9 >/dev/null || fail "placement failed"
   grep -qx "$(id_of ci-runner-build-1) 3" "$CRF_RUNDIR/cpu-usage.sample" || fail "the lifecycle tick did not sample usage"
 ) || exit 1
 
+# ---- usage through the Docker Engine API (CRF_HOST_VIEW=docker) ------------------
+# The Unraid 8 controller cannot read the host cgroup tree. A stub curl answers
+# the stats endpoint from the same fake cpu.stat files (in nanoseconds, with
+# precpu_stats first so a reader that takes the first total_usage is caught),
+# or from an override in $tmp/stats/<id>, so both views must agree.
+CURL_LOG="$tmp/curl.log"; : > "$CURL_LOG"
+mkdir -p "$tmp/stats"
+curl() {
+  local sock="" max_time="" url="" id usage file
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --unix-socket) sock="$2"; shift ;;
+      --max-time) max_time="$2"; shift ;;
+      http://*) url="$1" ;;
+    esac
+    shift
+  done
+  printf '%s %s %s\n' "$sock" "$max_time" "$url" >> "$CURL_LOG"
+  [ ! -e "$tmp/stats/sleep" ] || sleep "$(cat "$tmp/stats/sleep")"
+  id="${url#http://localhost/containers/}"; id="${id%%/*}"
+  [ "$url" = "http://localhost/containers/$id/stats?stream=false&one-shot=true" ] || return 22
+  if [ -e "$tmp/stats/$id" ]; then
+    [ "$(cat "$tmp/stats/$id")" != FAIL ] || return 22
+    cat "$tmp/stats/$id"; return 0
+  fi
+  for file in "$tmp/cgroup/docker/$id/cpu.stat" "$tmp/cgroup/system.slice/docker-$id.scope/cpu.stat"; do
+    [ -r "$file" ] || continue
+    usage="$(awk '$1 == "usage_usec" { print $2 }' "$file")"
+    printf '{"read":"2026-12-10T00:00:00Z","id":"%s","precpu_stats":{"cpu_usage":{"total_usage":99999999999},"system_cpu_usage":0},"cpu_stats":{"cpu_usage":{"total_usage":%s,"usage_in_kernelmode":1},"system_cpu_usage":5,"online_cpus":32}}\n' \
+      "$id" "$((usage * 1000))"
+    return 0
+  done
+  return 22
+}
+(
+  # Both views report the same containers and the same microseconds.
+  eight_runners
+  set_rates 100 ci-runner-build-1=2000 ci-runner-build-2=500 ci-runner-build-4=1500
+  cpu_stat ci-runner-build-3 77 systemd
+  host_view="$(crf_cpu_usage_now | sort)"
+  [ -n "$host_view" ] && [ ! -s "$CURL_LOG" ] || fail "host-view usage was empty or used the Docker API"
+  docker_view="$(CRF_HOST_VIEW=docker crf_cpu_usage_now)" || fail "docker-view usage failed"
+  [ "$docker_view" = "$host_view" ] || fail "docker-view usage differs: $docker_view vs $host_view"
+  [ "$(wc -l < "$CURL_LOG" | tr -d ' ')" = 8 ] || fail "docker view did not ask once per live managed container"
+  if grep -qv '^/var/run/docker.sock 3 ' "$CURL_LOG"; then fail "docker-view stats requests used the wrong socket or no timeout"; fi
+  # Placement measures load the same way through Docker.
+  set_rates 100 ci-runner-build-1=3500 ci-runner-build-2=3500 ci-runner-build-3=3500 ci-runner-build-4=600 \
+    ci-runner-build-5=3500 ci-runner-build-6=3500 ci-runner-build-7=0 ci-runner-build-8=1200
+  [ "$(CRF_HOST_VIEW=docker crf_cpu_pinning_choose 4 ci-runner-build-9 2>/dev/null)" = '12-15 1200 1' ] \
+    || fail "docker-view placement did not measure load"
+  # DOCKER_HOST names the socket; one that is not a Unix socket gives no sample.
+  : > "$CURL_LOG"
+  CRF_HOST_VIEW=docker DOCKER_HOST=unix:///run/other/docker.sock crf_cpu_usage_now >/dev/null
+  if grep -qv '^/run/other/docker.sock ' "$CURL_LOG"; then fail "DOCKER_HOST socket was not used"; fi
+  if CRF_HOST_VIEW=docker DOCKER_HOST=tcp://127.0.0.1:2375 crf_cpu_usage_now >/dev/null 2>&1; then
+    fail "a TCP DOCKER_HOST produced a usage sample"
+  fi
+  # A container whose stats cannot be read or are malformed is left out.
+  reset_host "$smt_host"
+  : > "$CURL_LOG"
+  ok_id="$(id_of ok)"; rest=(missing curl-fails no-cpu-stats pre-only negative huge text)
+  for name in ok "${rest[@]}"; do printf '%s running -\n' "$name" >> "$CONTAINERS"; done
+  printf '{\n  "cpu_stats": {\n    "cpu_usage": {\n      "total_usage": 1234567999\n    }\n  }\n}\n' > "$tmp/stats/$ok_id"
+  printf 'FAIL\n' > "$tmp/stats/$(id_of curl-fails)"
+  printf '{"precpu_stats":{"cpu_usage":{"total_usage":5}}}\n' > "$tmp/stats/$(id_of no-cpu-stats)"
+  printf '{"cpu_stats":{"system_cpu_usage":5},"precpu_stats":{"cpu_usage":{"total_usage":5}}}\n' > "$tmp/stats/$(id_of pre-only)"
+  printf '{"cpu_stats":{"cpu_usage":{"total_usage":-5}}}\n' > "$tmp/stats/$(id_of negative)"
+  printf '{"cpu_stats":{"cpu_usage":{"total_usage":1234567890123456789012}}}\n' > "$tmp/stats/$(id_of huge)"
+  printf 'Error response from daemon\n' > "$tmp/stats/$(id_of text)"
+  [ "$(CRF_HOST_VIEW=docker crf_cpu_usage_now)" = "$ok_id 1234567" ] \
+    || fail "docker-view usage did not skip unreadable stats: $(CRF_HOST_VIEW=docker crf_cpu_usage_now)"
+  # Requests run in parallel rounds, so slow answers do not add up per runner.
+  : > "$CONTAINERS"; rm -f "$tmp/stats/"*
+  for i in 1 2 3 4 5 6 7 8 9 10; do printf 'slow-%s running -\n' "$i" >> "$CONTAINERS"; cpu_stat "slow-$i" "$i"; done
+  printf '1\n' > "$tmp/stats/sleep"
+  SECONDS=0
+  [ "$(CRF_HOST_VIEW=docker CRF_DOCKER_STATS_PARALLEL=5 crf_cpu_usage_now | wc -l | tr -d ' ')" = 10 ] \
+    || fail "parallel docker-view usage lost containers"
+  [ "$SECONDS" -lt 5 ] || fail "docker-view usage took ${SECONDS}s for two rounds of 1s requests"
+  rm -f "$tmp/stats/sleep"
+) || exit 1
+rm -rf "$tmp/stats"; : > "$CURL_LOG"
+
 # A limit larger than any L3 domain falls back to one host-wide domain.
 reset_host "$smt_host"
 expect_place 20 ci-runner-build-xl-1 0-19

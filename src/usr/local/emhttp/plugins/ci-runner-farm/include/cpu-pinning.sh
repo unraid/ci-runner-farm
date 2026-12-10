@@ -253,11 +253,14 @@ crf_cpu_pinning_load() {
 # ---- recent CPU usage of live managed containers ---------------------------
 # Print "id usage_usec" for each live managed container whose cgroup v2
 # cpu.stat is readable under CRF_CGROUP_ROOT (default /sys/fs/cgroup), for the
-# cgroupfs and systemd Docker cgroup drivers.
+# cgroupfs and systemd Docker cgroup drivers. With CRF_HOST_VIEW=docker the
+# host cgroup tree is not visible, so the usage comes from Docker instead
+# (crf_cpu_usage_now_docker), with the same output.
 crf_cpu_usage_now() {
   local root="${CRF_CGROUP_ROOT:-/sys/fs/cgroup}" ids id file usage
   ids="$(docker ps -q --no-trunc --filter "label=${MANAGED_LABEL}" \
     --filter status=running --filter status=paused --filter status=restarting)" || return 1
+  if crf_host_view_docker; then crf_cpu_usage_now_docker "$ids"; return; fi
   for id in $ids; do
     [[ "$id" =~ ^[0-9a-f]{64}$ ]] || continue
     for file in "$root/docker/$id/cpu.stat" "$root/system.slice/docker-$id.scope/cpu.stat"; do
@@ -267,6 +270,83 @@ crf_cpu_usage_now() {
       break
     done
   done
+}
+
+# Docker Engine API stats reads: seconds each request may take, and how many
+# run at once. Both bound how long a sample takes with many runners: 30
+# runners need ceil(30/8) = 4 rounds, so at most about 12 s when every request
+# times out, and well under a second when the daemon answers normally.
+CRF_DOCKER_STATS_TIMEOUT="${CRF_DOCKER_STATS_TIMEOUT:-3}"
+CRF_DOCKER_STATS_PARALLEL="${CRF_DOCKER_STATS_PARALLEL:-8}"
+
+# Read one stats response on stdin and print cpu_stats.cpu_usage.total_usage
+# (nanoseconds). Plain awk, because the controller image has no jq. The key
+# "cpu_stats" in quotes never matches "precpu_stats", and braces are counted
+# outside strings to find the end of each object.
+# shellcheck disable=SC2016  # an awk program; awk expands its variables
+CRF_DOCKER_STATS_AWK='
+function object(text, key,   start, rest, i, c, depth, quoted, escaped) {
+  start = index(text, "\"" key "\"")
+  if (!start) return ""
+  rest = substr(text, start + length(key) + 2)
+  if (!match(rest, /^[ \t\r\n]*:[ \t\r\n]*\{/)) return ""
+  rest = substr(rest, RLENGTH)
+  depth = 0; quoted = 0; escaped = 0
+  for (i = 1; i <= length(rest); i++) {
+    c = substr(rest, i, 1)
+    if (quoted) {
+      if (escaped) escaped = 0
+      else if (c == "\\") escaped = 1
+      else if (c == "\"") quoted = 0
+      continue
+    }
+    if (c == "\"") quoted = 1
+    else if (c == "{") depth++
+    else if (c == "}" && --depth == 0) return substr(rest, 1, i)
+  }
+  return ""
+}
+{ body = body $0 "\n" }
+END {
+  usage = object(object(body, "cpu_stats"), "cpu_usage")
+  if (!match(usage, /"total_usage"[ \t\r\n]*:[ \t\r\n]*[0-9]+[ \t\r\n]*[,}]/)) exit 1
+  value = substr(usage, RSTART, RLENGTH)
+  gsub(/[^0-9]/, "", value)
+  print value
+}'
+
+# Print "id usage_usec" for container $2 from the stats endpoint on Docker
+# socket $1. Prints nothing when the stats cannot be read or are malformed.
+crf_docker_cpu_usage_usec() {
+  local sock="$1" id="$2" body ns
+  body="$(curl --silent --fail --max-time "$CRF_DOCKER_STATS_TIMEOUT" --unix-socket "$sock" \
+    "http://localhost/containers/$id/stats?stream=false&one-shot=true" 2>/dev/null)" || return 0
+  ns="$(printf '%s\n' "$body" | awk "$CRF_DOCKER_STATS_AWK" 2>/dev/null)" || return 0
+  [[ "$ns" =~ ^[0-9]{1,18}$ ]] || return 0
+  printf '%s %s\n' "$id" "$((10#$ns / 1000))"
+}
+
+# crf_cpu_usage_now for CRF_HOST_VIEW=docker: the controller cannot read the
+# host cgroup tree, so each container's CPU time comes from the Docker Engine
+# API over the socket the docker CLI uses. one-shot=true returns a single
+# reading at once instead of waiting a second for a second one. $1 is the
+# container IDs from crf_cpu_usage_now; output lines are sorted by ID.
+crf_cpu_usage_now_docker() {
+  local ids="$1" sock
+  sock="$(crf_docker_socket)" || return 1
+  [[ "$CRF_DOCKER_STATS_PARALLEL" =~ ^[1-9][0-9]{0,2}$ ]] || return 1
+  # A subshell, so the waits below see only these requests.
+  (
+    local id
+    local -a pids=()
+    for id in $ids; do
+      [[ "$id" =~ ^[0-9a-f]{64}$ ]] || continue
+      crf_docker_cpu_usage_usec "$sock" "$id" &
+      pids+=("$!")
+      if [ "${#pids[@]}" -ge "$CRF_DOCKER_STATS_PARALLEL" ]; then wait "${pids[@]}"; pids=(); fi
+    done
+    [ "${#pids[@]}" -eq 0 ] || wait "${pids[@]}"
+  ) | sort
 }
 
 # Wall clock in milliseconds; whole seconds where date lacks %N.

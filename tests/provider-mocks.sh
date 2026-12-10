@@ -15,6 +15,7 @@ source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
 # Keep the real implementation available after transaction-specific mocks replace
 # cmd_stop later in this single-process test harness.
 eval "$(declare -f cmd_stop | sed '1s/^cmd_stop /engine_cmd_stop /')"
+eval "$(declare -f github_kvm_gid | sed '1s/^github_kvm_gid /engine_github_kvm_gid /')"
 
 fail() { printf 'PROVIDER MOCK FAIL: %s\n' "$*" >&2; exit 1; }
 mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
@@ -177,8 +178,123 @@ grep -qx 'KVM_GID=108' <<< "$github_args" || fail "KVM group was not sent to the
 clear_args_tmpdir || fail "engine could not retire the KVM runner token dir"
 github_kvm_gid() { return 1; }
 RUNNER_LABELS='self-hosted,unraid,build,kvm'
-if github_build_args 1 ci-runner-1 >/dev/null 2>&1; then fail "KVM label was advertised without a device"; fi
+if github_build_args 1 ci-runner-1 >/dev/null 2>"$tmp/kvm-host.err"; then fail "KVM label was advertised without a device"; fi
+[ "$(cat "$tmp/kvm-host.err")" = '[ci-runner-farm] ERROR: runner label kvm requires group-writable /dev/kvm' ] \
+  || fail "host-mode KVM error changed: $(cat "$tmp/kvm-host.err")"
 RUNNER_LABELS='self-hosted,unraid,build'
+
+# CRF_HOST_VIEW=docker (the Unraid 8 controller) has no /dev/kvm of its own.
+# The engine learns the device's mode and group from one short-lived probe
+# container per engine process, run from the runner image without pulling,
+# networking, or the managed-runner label.
+(
+  eval "$(declare -f engine_github_kvm_gid | sed '1s/^engine_github_kvm_gid /github_kvm_gid /')"
+  unset -f docker
+  export CRF_HOST_VIEW=docker
+  fakebin="$tmp/kvm-fakebin"; KVM_DOCKER_LOG="$tmp/kvm-docker.log"
+  mkdir -p "$fakebin"
+  cat > "$fakebin/docker" <<FAKE
+#!/usr/bin/env bash
+{ printf '%s\n' "\$@"; echo '--'; } >> "$KVM_DOCKER_LOG"
+case "\$1 \${2:-}" in
+  'image inspect') [ ! -e "$tmp/kvm-no-image" ] ;;
+  'run '*)
+    [ ! -e "$tmp/kvm-probe-sleep" ] || sleep 5
+    cat "$tmp/kvm-probe-err" >&2 2>/dev/null
+    cat "$tmp/kvm-probe-out" 2>/dev/null
+    exit "\$(cat "$tmp/kvm-probe-rc" 2>/dev/null || echo 0)" ;;
+  'rm '*) exit 0 ;;
+  *) exit 0 ;;
+esac
+FAKE
+  chmod +x "$fakebin/docker"
+  PATH="$fakebin:$PATH"
+  probe_runs() { grep -cx 'run' "$KVM_DOCKER_LOG" 2>/dev/null || true; }
+  kvm_reset() { rm -f "$CRF_RUNDIR"/kvm-probe.* "$CRF_RUNDIR/kvm-gid.last" "$tmp"/kvm-probe-* "$tmp/kvm-no-image"; : > "$KVM_DOCKER_LOG"; }
+
+  # Success: the group is passed to the runner, and one probe serves the
+  # whole engine process (fingerprints and every later runner reuse it).
+  kvm_reset
+  printf '660 108\n' > "$tmp/kvm-probe-out"
+  RUNNER_LABELS='self-hosted,unraid,build,kvm'
+  github_build_args 1 ci-runner-1 2>"$tmp/kvm.err" || fail "docker-view KVM argv generation failed: $(cat "$tmp/kvm.err")"
+  github_args="$(printf '%s\n' "${ARGS[@]}")"
+  printf '%s\n' "$github_args" | grep -A1 -Fx -- '--device' | tail -1 | grep -qx '/dev/kvm' || fail "docker-view KVM device missing"
+  printf '%s\n' "$github_args" | grep -A1 -Fx -- '--group-add' | tail -1 | grep -qx '108' || fail "docker-view KVM group missing"
+  grep -qx 'KVM_GID=108' <<< "$github_args" || fail "docker-view KVM group was not sent to the runner entrypoint"
+  clear_args_tmpdir || fail "could not retire the docker-view KVM token dir"
+  probe="$(awk 'BEGIN { RS = "--\n" } /^run\n/ { print; exit }' "$KVM_DOCKER_LOG")"
+  expected_probe="$(printf '%s\n' run --rm --pull=never --network=none --name)"
+  [ "$(printf '%s\n' "$probe" | head -5)" = "$expected_probe" ] || fail "probe options changed: $probe"
+  probe_tail="$(printf '%s\n' "$probe" | sed -n '7,$p')"
+  [ "$probe_tail" = "$(printf '%s\n' --device /dev/kvm --label net.unraid.ci-runner-farm.role=kvm-probe \
+    --entrypoint stat "$(builtin_image)" -c '%a %g' /dev/kvm)" ] || fail "probe command changed: $probe"
+  if grep -qF "$MANAGED_LABEL" <<< "$probe"; then fail "the KVM probe carries the managed-runner label"; fi
+  [ "$(crf_confgen)" != "$legacy_confgen" ] || fail "docker-view KVM did not change the runner fingerprint"
+  kvm_confgen="$(crf_confgen)"
+  github_build_args 2 ci-runner-2 >/dev/null 2>&1 || fail "second docker-view KVM runner failed"
+  clear_args_tmpdir || fail "could not retire the second docker-view KVM token dir"
+  [ "$(probe_runs)" = 1 ] || fail "KVM was probed $(probe_runs) times in one engine process"
+  # A new engine process probes again (a different PID owns the cache).
+  : > "$KVM_DOCKER_LOG"
+  [ "$(bash -c 'CRF_SOURCE_ONLY=1; source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh; github_kvm_gid' 2>/dev/null)" = 108 ] \
+    || fail "a new engine process did not get the KVM group"
+  [ "$(probe_runs)" = 1 ] || fail "a new engine process did not probe KVM"
+
+  # Failures keep the host-mode error and add the probe's reason.
+  expect_kvm_failure() { # reason
+    : > "$KVM_DOCKER_LOG"; rm -f "$CRF_RUNDIR"/kvm-probe.*
+    if github_build_args 1 ci-runner-1 >/dev/null 2>"$tmp/kvm.err"; then fail "KVM runner started although $1"; fi
+    grep -qxF "[ci-runner-farm] ERROR: runner label kvm requires group-writable /dev/kvm ($1)" "$tmp/kvm.err" \
+      || fail "unexpected KVM error: $(cat "$tmp/kvm.err")"
+  }
+  kvm_reset
+  printf '%s\n' 'docker: Error response from daemon: error gathering device information while adding custom device "/dev/kvm": no such file or directory.' > "$tmp/kvm-probe-err"
+  echo 125 > "$tmp/kvm-probe-rc"
+  expect_kvm_failure 'the /dev/kvm probe container failed: docker: Error response from daemon: error gathering device information while adding custom device "/dev/kvm": no such file or directory.'
+  kvm_reset
+  printf '600 0\n' > "$tmp/kvm-probe-out"
+  expect_kvm_failure '/dev/kvm has mode 600, which is not group read-write'
+  kvm_reset
+  printf 'garbage\n' > "$tmp/kvm-probe-out"
+  expect_kvm_failure 'the /dev/kvm probe printed an unexpected result'
+  kvm_reset
+  touch "$tmp/kvm-no-image"
+  expect_kvm_failure "the runner image $(builtin_image) is not present locally to probe /dev/kvm with"
+  [ "$(probe_runs)" = 0 ] || fail "KVM was probed without a local runner image"
+  kvm_reset
+  touch "$tmp/kvm-probe-sleep"
+  CRF_KVM_PROBE_TIMEOUT=1 expect_kvm_failure 'the /dev/kvm probe container did not finish within 1s'
+  grep -qx 'rm' "$KVM_DOCKER_LOG" || fail "a timed-out KVM probe was not removed"
+  # A failure is reused briefly, then probed again; a success is then kept.
+  kvm_reset
+  printf '600 0\n' > "$tmp/kvm-probe-out"
+  github_kvm_gid >/dev/null 2>&1 && fail "a mode-600 /dev/kvm was accepted"
+  printf '660 108\n' > "$tmp/kvm-probe-out"
+  github_kvm_gid >/dev/null 2>&1 && fail "a recent KVM probe failure was not reused"
+  [ "$(probe_runs)" = 1 ] || fail "a recent KVM probe failure was probed again"
+  [ "$(CRF_KVM_PROBE_RETRY=0 github_kvm_gid 2>/dev/null)" = 108 ] || fail "an old KVM probe failure was not probed again"
+  [ "$(github_kvm_gid 2>/dev/null)" = 108 ] && [ "$(probe_runs)" = 2 ] || fail "a KVM probe success was not kept"
+  # After a success, a transient probe failure (in this or a later engine
+  # process) keeps the fingerprint, so healthy kvm runners are not recycled.
+  kvm_reset
+  printf '660 108\n' > "$tmp/kvm-probe-out"
+  [ "$(crf_confgen)" = "$kvm_confgen" ] || fail "a successful KVM probe changed the fingerprint"
+  rm -f "$CRF_RUNDIR"/kvm-probe.* "$tmp"/kvm-probe-*
+  echo 125 > "$tmp/kvm-probe-rc"
+  [ "$(crf_confgen)" = "$kvm_confgen" ] || fail "a transient KVM probe failure changed the fingerprint"
+  # With no successful probe ever, a failed probe gives the same fingerprint
+  # as a missing host device.
+  kvm_reset
+  echo 125 > "$tmp/kvm-probe-rc"
+  missing_confgen="$(crf_confgen)"
+  [ "$missing_confgen" != "$kvm_confgen" ] || fail "a failed KVM probe kept the available-device fingerprint"
+  # shellcheck disable=SC2329  # the stub is called through crf_confgen
+  [ "$missing_confgen" = "$(CRF_HOST_VIEW=host; github_kvm_gid() { return 1; }; crf_confgen)" ] \
+    || fail "a failed KVM probe fingerprint differs from a missing host device"
+  kvm_reset
+) || exit 1
+unset CRF_HOST_VIEW
 
 GH_SCOPE=org
 github_build_args 1 ci-runner-1 || fail "GitHub org argv generation failed"

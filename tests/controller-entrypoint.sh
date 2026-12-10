@@ -10,7 +10,9 @@
 # 4. a missing lifecycle daemon is fine with no runners; with runners the
 #    controller starts it, and reports degraded only if that does not help;
 # 5. settings the controller cannot honour are refused by name, parsed as the
-#    engine parses them; a slow engine start keeps the heartbeat fresh;
+#    engine parses them; CPU pinning and the kvm label start, with the engine
+#    told to learn host facts through Docker; a slow engine start keeps the
+#    heartbeat fresh;
 # 6. the recommendation history moves to the bound cache folder;
 # 7. a missing or malformed parent label stops the controller;
 # 8. the docker wrapper labels created containers, fails closed without a
@@ -29,6 +31,7 @@ echo "\$1" >>"$work/calls"
 case "\$1" in
   start)
     printf '%s\n' "\${CRF_HISTORY_FILE:-unset}" >"$work/history-env"
+    printf '%s\n' "\${CRF_HOST_VIEW:-unset}" >"$work/host-view-env"
     exit "\$(cat "$work/start-rc" 2>/dev/null || echo 0)" ;;
   lifecycle-status) cat "$work/lifecycle" 2>/dev/null || echo "running (pid 1)" ;;
   lifecycle-start) [ -e "$work/lifecycle-start-fixes" ] && echo "running (pid 2)" >"$work/lifecycle" ;;
@@ -69,7 +72,7 @@ launch() {
 terminate() { kill -TERM "$pid"; wait "$pid" || true; pid=""; }
 reset() {
   rm -rf -- "$work/config" "$work/control" "$work/run" "$work/calls" "$work/start-rc" \
-    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/cache"
+    "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache"
   mkdir -p "$work/config"
 }
 config() { printf '%s\n' "$@" >"$work/config/ci-runner-farm.cfg"; }
@@ -131,10 +134,29 @@ terminate
 
 # 5.
 reset
-config 'CI_PROVIDER="github"' ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
+config 'CI_PROVIDER="gitlab"' ' SHARE_DOCKER_SOCK="true"' "STORAGE_START_GUARD='true'" ' NETWORK_ISOLATION=strict' \
+  ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
-wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CPU_PINNING kvm-label"
+wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
 [ "$(count start)" = 0 ] || fail "started an unsupported configuration"
+terminate
+# Each one alone is refused too.
+for refused in 'CI_PROVIDER="gitlab"|CI_PROVIDER=gitlab' 'SHARE_DOCKER_SOCK="true"|SHARE_DOCKER_SOCK' \
+  'STORAGE_START_GUARD="true"|STORAGE_START_GUARD' 'NETWORK_ISOLATION="strict"|NETWORK_ISOLATION=strict'; do
+  reset
+  config 'CI_PROVIDER="github"' "${refused%%|*}"
+  launch
+  wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: ${refused#*|}"
+  [ "$(count start)" = 0 ] || fail "started with ${refused%%|*}"
+  terminate
+done
+# CPU pinning and the kvm label (global or in a pool) work through Docker.
+reset
+config 'CI_PROVIDER="github"' ' CPU_PINNING="true"' 'RUNNER_LABELS="self-hosted,kvm"' \
+  'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
+launch
+wait_for "$work/control/state" running
+[ "$(cat "$work/host-view-env")" = docker ] || fail "engine host view is $(cat "$work/host-view-env")"
 terminate
 
 # 5b.

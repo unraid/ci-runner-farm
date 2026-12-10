@@ -45,6 +45,9 @@ esac
 export CRF_CFGDIR CRF_RUNDIR CRF_CONTAINER_PARENT_LABEL
 # Core's broker grant has no NET_ADMIN, so the engine must not touch iptables.
 export CRF_FIREWALL=unmanaged
+# Nor /dev/kvm or the host cgroup tree: the engine learns about /dev/kvm from a
+# probe container and runner CPU time from Docker's stats API (U8-2942).
+export CRF_HOST_VIEW=docker
 CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
 
 state() {
@@ -86,21 +89,21 @@ cfg_value() {
   printf '%s' "$value"
 }
 
-# Engine settings this controller cannot honour yet, because Core's broker
-# grant gives no /dev/kvm, host cgroup tree, host Docker data root or firewall
-# access (Linear U8-2942), or because they would create containers without the
-# parent label. Refuse them by name instead of failing later with an engine
-# error that points elsewhere.
+# Engine settings this controller cannot honour yet. Refuse them by name
+# instead of failing later with an engine error that points elsewhere.
+# CPU_PINNING and the kvm label work through the Docker socket
+# (CRF_HOST_VIEW=docker). The rest stay refused until Core offers an API for
+# them (Linear U8-2942): STORAGE_START_GUARD measures the host Docker data root
+# (needs daemon-owned Docker storage facts), and NETWORK_ISOLATION=strict
+# writes host firewall rules (needs a Core firewall operation).
+# SHARE_DOCKER_SOCK and CI_PROVIDER=gitlab would create containers on the host
+# daemon without Core's parent label.
 unsupported() {
-  local found="" token
+  local found=""
   [ "$(cfg_value CI_PROVIDER)" = gitlab ] && found="$found CI_PROVIDER=gitlab"
   [ "$(cfg_value SHARE_DOCKER_SOCK)" = true ] && found="$found SHARE_DOCKER_SOCK"
   [ "$(cfg_value STORAGE_START_GUARD)" = true ] && found="$found STORAGE_START_GUARD"
-  [ "$(cfg_value CPU_PINNING)" = true ] && found="$found CPU_PINNING"
   [ "$(cfg_value NETWORK_ISOLATION)" = strict ] && found="$found NETWORK_ISOLATION=strict"
-  for token in $(printf '%s,%s' "$(cfg_value RUNNER_LABELS)" "$(cfg_value RUNNER_POOLS)" | tr ',|' '  '); do
-    [ "$token" = kvm ] && { found="$found kvm-label"; break; }
-  done
   printf '%s' "${found# }"
 }
 
