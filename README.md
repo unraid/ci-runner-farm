@@ -820,7 +820,8 @@ check, and it is never written to flash.
 The farm writes one line per timed operation to `timing.log` in its runtime
 directory (`/var/local/emhttp/ci-runner-farm`). Timed operations are fleet
 lock uses, recycles, runner starts, autoscale and lifecycle checks, and
-batches of runner exits. Each line is `key=value` fields:
+batches of runner exits. It also records the growth gate's decisions. Each line
+is `key=value` fields:
 
 ```text
 ts=1767225600.123 op=recycle subject=ci-runner-build-3 rc=0 total_ms=9810 checks_ms=40 inventory_ms=1200 ...
@@ -834,7 +835,46 @@ replacement, so add the repeats. `op=lock` lines give the wait for the fleet
 lock, the time it was held (`hold_ms`), and the time the holder gave it back
 in between, for example in a pause between replacements (`released_ms`, not
 part of `hold_ms`). `rc=busy` marks a check that skipped because the lock was
-taken. The file stays under 4 MiB: when it grows past that, its older half is
+taken, and `rc=busy` on an exit batch or a command that gave up waiting for it.
+Otherwise `rc` is the operation's exit status.
+
+`op=gate` lines record each decision of the growth gate on a start above the
+pool minimum. They have no `total_ms`. `rc` is 0 when the gate allowed the
+start and 1 when it did not, and `reason` says why:
+
+```text
+ts=1767225620.789 op=gate subject=ci-runner-build-10 rc=1 reason=withheld:cpu cpu=84
+```
+
+| `reason` | Meaning |
+| --- | --- |
+| `admitted` | The gate allowed the start. |
+| `withheld:cpu` | Host CPU was above the ceiling. |
+| `withheld:cpu-block` | The CPU block the runner would get was busy. |
+| `withheld:memory`, `withheld:memory-pressure` | Not enough free memory, or memory pressure. |
+| `withheld:metrics`, `withheld:settings` | Host metrics could not be read, or a setting is invalid. |
+| `withheld:pool` | The slot's pool could not be read. |
+| `paced:count` | This check had already admitted its limit of starts. |
+| `paced:block` | This check had already admitted a start on a measured CPU block. |
+| `unrecorded` | The gate refused without giving a reason. |
+
+`cpu` is the host CPU percent this check had read, or `-` if it had read none.
+The gate decides `withheld:settings`, `withheld:pool`, `paced:count` and
+`unrecorded` without reading the CPU, so those lines can show the reading of an
+earlier decision in the same check. `subject` is the
+slot name. For a new runner in the single layout it is `runner_<n>`, the number
+of runners the start would reach, not a slot name. Characters outside letters, digits, `.`,
+`_` and `-` become `_`.
+
+Starts that are not gated write no line. The one exception is
+`withheld:pool`: it is written for any start of a slot whose pool cannot be
+read, even a refill, because the floor is not known then. Neither do checks that never ask the
+gate, for example about a slot that is not yet confirmed as exited. A line is
+about 85 bytes. A held slot writes one each time a check asks about it, which can
+be more than once per check interval. These lines share the size limit below, so
+the file covers a shorter time when slots are held.
+
+The file stays under 4 MiB: when it grows past that, its older half is
 dropped. It is never written to flash. Timing never changes what an
 operation does or returns.
 

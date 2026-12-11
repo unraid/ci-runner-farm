@@ -69,6 +69,7 @@ bash tests/log-redaction.sh
 bash tests/provider-mocks.sh
 bash tests/cpu-pinning.sh
 bash tests/growth-backpressure.sh
+bash tests/growth-gate-line.sh
 bash tests/phase-timing.sh
 bash tests/store-purge.sh
 bash tests/fresh-workspace.sh
