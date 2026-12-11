@@ -6,13 +6,14 @@
 # Core's plugin runtime root, which Core mounts at the same path on the host
 # and in this container, so paths the engine hands to Docker are host paths.
 #
-#   control/request    written by the plugin: "stop" stops and removes every
-#                      runner (the engine's stop).
+#   control/request    written by the plugin: "stop <id>" asks every runner
+#                      to drain. A legacy "stop" is also accepted.
 #   control/state      written here: waiting:configuration, starting, running,
 #                      degraded:<reason>, stopping, stopped, detached, or
 #                      failed:<reason>.
 #   control/heartbeat  written here every poll: seconds since the epoch, so
 #                      the plugin can tell a live state from a stale one.
+#   control/stop-result  written here after a drain finishes or fails.
 #
 # A failed start is retried with backoff (GitHub or the pool may not be ready
 # yet at boot). Runners are never stopped because of a failure.
@@ -36,6 +37,9 @@ BUILTIN_IMAGE="${CRF_CONTROLLER_BUILTIN_IMAGE:-ci-runner-farm-runner:latest}"
 LIFECYCLE_CHECK_EVERY="${CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY:-6}"   # polls; about 30 s
 RETRY_MIN_POLLS="${CRF_CONTROLLER_RETRY_MIN_POLLS:-6}"               # about 30 s
 RETRY_MAX_POLLS="${CRF_CONTROLLER_RETRY_MAX_POLLS:-120}"             # about 10 min
+STOP_WAIT_SECONDS="${CRF_CONTROLLER_STOP_WAIT_SECONDS:-900}"
+STOP_POLL_SECONDS="${CRF_CONTROLLER_STOP_POLL_SECONDS:-15}"
+[[ "$STOP_WAIT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "invalid stop wait" >&2; exit 64; }
 
 : "${CRF_CFGDIR:?CRF_CFGDIR must name the staged configuration directory}"
 : "${CRF_RUNDIR:?CRF_RUNDIR must name the runtime directory}"
@@ -51,6 +55,7 @@ export CRF_FIREWALL=unmanaged
 # probe container and runner CPU time from Docker's stats API (U8-2942).
 export CRF_HOST_VIEW=docker
 CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
+DRAIN_TOKEN_FILE="$CRF_RUNDIR/drain-github-token"
 
 state() {
   local tmp="$CRF_CONTROL_DIR/.state.$$"
@@ -69,11 +74,18 @@ request() {
   printf '%s' "$value"
 }
 
+is_stop_request() {
+  local value="$1"
+  [ "$value" = stop ] || [[ "$value" =~ ^stop\ [0-9a-f]{32}$ ]]
+}
+
+stop_requested() { is_stop_request "$(request)"; }
+
 # One poll interval. Returns 1 when a stop was requested meanwhile.
 pause() {
   sleep "$POLL_SECONDS" & wait $!
   heartbeat
-  [ "$(request)" != stop ]
+  ! stop_requested
 }
 
 # The last value of KEY in the staged configuration, parsed as the engine's
@@ -134,7 +146,16 @@ engine() {
   local rc
   ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
   HEARTBEAT_PID=$!
-  "$ENGINE" "$@" &
+  if [ "$1" = stop-drained ]; then
+    local drain_config="${CRF_CONTROL_DIR%/*}/drain-config" config="$CRF_CFGDIR"
+    if [ -f "$drain_config/ci-runner-farm.cfg" ]; then
+      config="$drain_config"
+    fi
+    CRF_CFGDIR="$config" CRF_GITHUB_APP_TOKEN_FILE="$DRAIN_TOKEN_FILE" \
+      timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+  else
+    "$ENGINE" "$@" &
+  fi
   wait $!
   rc=$?
   kill "$HEARTBEAT_PID" 2>/dev/null
@@ -143,19 +164,89 @@ engine() {
   return "$rc"
 }
 
-# A full stop: the engine stops every runner, deregisters it from GitHub and
-# removes its container, like Stop on the Unraid 7 settings page. Runners left
-# by an earlier controller are included. Then wait for the plugin to clear the
-# request and start over.
-stop_fleet() {
+stop_result() {
+  local tmp="$CRF_CONTROL_DIR/.stop-result.$$"
+  if printf '%s %s\n' "$1" "$2" >"$tmp" && mv -fT -- "$tmp" "$CRF_CONTROL_DIR/stop-result"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+# A named request keeps its result across controller replacement. Only a
+# request with no result needs recovery, and an explicit retry has a new ID.
+settled_stop() {
+  local id="$1" result="$CRF_CONTROL_DIR/stop-result" outcome
+  [[ "$id" =~ ^[0-9a-f]{32}$ ]] || return 1
+  [ -f "$result" ] && [ ! -L "$result" ] || return 1
+  for outcome in stopped failed; do
+    if head -c 64 -- "$result" | cmp -s -- - <(printf '%s %s\n' "$id" "$outcome"); then
+      printf '%s' "$outcome"
+      return
+    fi
+  done
+  return 1
+}
+
+clear_drain_token() {
+  rm -f -- "$DRAIN_TOKEN_FILE" "$DRAIN_TOKEN_FILE.expires" "$DRAIN_TOKEN_FILE.retry" "$DRAIN_TOKEN_FILE.refresh"
+}
+
+complete_stop() {
+  local intent="$1" id="${1#stop }" rc deadline remaining outcome
+  if outcome="$(settled_stop "$id")"; then
+    report_stop_state "$outcome"
+    return
+  fi
+
+  deadline=$((SECONDS + STOP_WAIT_SECONDS))
+  outcome="failed"
   state "stopping"
-  if engine stop; then
+  # A new request can change the App or its installation. Keep the drain
+  # cache separate from the live process and clear it before every retry.
+  if clear_drain_token; then
+    while [ "$(request)" = "$intent" ]; do
+      remaining=$((deadline - SECONDS))
+      [ "$remaining" -gt 0 ] || break
+      rc=0
+      # An unfinished runner and its registration survive a timed-out pass.
+      engine stop-drained "$remaining" || rc=$?
+      case "$rc" in
+        0) outcome="stopped"; break ;;
+        75)
+          [ "$SECONDS" -lt "$deadline" ] || break
+          sleep "$STOP_POLL_SECONDS" & wait $!
+          heartbeat
+          ;;
+        *) break ;;
+      esac
+    done
+  fi
+  clear_drain_token || outcome="failed"
+  if stop_result "$id" "$outcome"; then
+    report_stop_state "$outcome"
+  else
+    state "failed:cannot publish runner drain result for $id"
+  fi
+}
+
+# The engine closes local admission and removes only runners that have
+# completed work. A waiting or failed drain leaves the stop request in effect.
+stop_fleet() {
+  local intent
+  while intent="$(request)"; is_stop_request "$intent"; do
+    complete_stop "$intent"
+    while [ "$(request)" = "$intent" ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
+  done
+  exec "$0"
+}
+
+report_stop_state() {
+  if [ "$1" = stopped ]; then
     state "stopped"
   else
-    state "failed:engine stop failed (see the controller log)"
+    state "failed:runner drain incomplete (see the controller log)"
   fi
-  while [ "$(request)" = stop ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
-  exec "$0"
 }
 
 # The /dev/kvm probe runs from this controller's own image, which is small and
@@ -164,16 +255,26 @@ stop_fleet() {
 # workload ids; with host networking and a private cgroup namespace the
 # controller has no other reliable way to find itself. Without exactly one
 # match the engine falls back to the runner image.
-probe_image() {
-  local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids image
+self_container_id() {
+  local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids
   ids="$(timeout -k 2 10 "$DOCKER" ps -q --no-trunc --filter "label=net.unraid.plugin.id=${owner%%/*}" \
     --filter "label=net.unraid.plugin.workload.id=${owner#*/}" 2>/dev/null)" || return 1
   [[ "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
-  image="$(timeout -k 2 10 "$DOCKER" inspect -f '{{.Image}}' "$ids" 2>/dev/null)" || return 1
+  printf '%s\n' "$ids"
+}
+
+probe_image() {
+  local image
+  image="$(timeout -k 2 10 "$DOCKER" inspect -f '{{.Image}}' "$1" 2>/dev/null)" || return 1
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "$image"
 }
-if CRF_KVM_PROBE_IMAGE="$(probe_image)"; then
+if CRF_CONTROLLER_CONTAINER_ID="$(self_container_id)"; then
+  export CRF_CONTROLLER_CONTAINER_ID
+else
+  unset CRF_CONTROLLER_CONTAINER_ID
+fi
+if [ -n "${CRF_CONTROLLER_CONTAINER_ID:-}" ] && CRF_KVM_PROBE_IMAGE="$(probe_image "$CRF_CONTROLLER_CONTAINER_ID")"; then
   export CRF_KVM_PROBE_IMAGE
 else
   unset CRF_KVM_PROBE_IMAGE
@@ -208,7 +309,7 @@ if ! install -d -m 0755 -- "$helpers" \
 fi
 export CRF_JOB_CLEANUP_SCRIPT="$helpers/runner-job-cleanup.sh"
 
-[ "$(request)" = stop ] && stop_fleet
+stop_requested && stop_fleet
 
 # Supervise a running fleet. Returns when a stop is requested.
 supervise() {

@@ -17,6 +17,7 @@ on:
       - go.mod
       - go.sum
       - tests/controller-entrypoint.sh
+      - tests/github-drain.sh
       - .github/workflows/controller-image.yml
   push:
     branches:
@@ -48,7 +49,9 @@ jobs:
           persist-credentials: false
 
       - name: Test the controller entrypoint
-        run: bash tests/controller-entrypoint.sh
+        run: |
+          bash tests/controller-entrypoint.sh
+          bash tests/github-drain.sh
 
       - name: Build
         run: |
@@ -62,7 +65,7 @@ jobs:
             mkdir -p /tmp/crf/config /tmp/crf/run
             export CRF_CFGDIR=/tmp/crf/config CRF_RUNDIR=/tmp/crf/run CRF_SOURCE_ONLY=1 CRF_FIREWALL=unmanaged
             source /usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
-            for tool in docker sqlite3 php fuser flock findmnt perl curl ip pgrep tini timeout awk sort stat; do
+            for tool in docker sqlite3 php fuser flock findmnt perl curl ip pgrep tini timeout awk sort stat cmp; do
               command -v "$tool" >/dev/null || { echo "missing $tool"; exit 1; }
             done
             test -x /usr/local/emhttp/plugins/ci-runner-farm/bin/ci-runner-auth

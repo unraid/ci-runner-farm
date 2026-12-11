@@ -30,6 +30,9 @@ cat >"$work/engine" <<ENGINE
 #!/usr/bin/env bash
 echo "\$1" >>"$work/calls"
 case "\$1" in
+  stop-drained)
+    printf '%s\n' "\$CRF_CFGDIR" "\${CRF_GITHUB_APP_TOKEN_FILE:-unset}" >"$work/drain-env"
+    exit "\$(cat "$work/stop-rc" 2>/dev/null || echo 0)" ;;
   start)
     printf '%s\n' "\${CRF_HISTORY_FILE:-unset}" >"$work/history-env"
     printf '%s\n' "\${CRF_HOST_VIEW:-unset}" >"$work/host-view-env"
@@ -74,12 +77,13 @@ launch() {
   CRF_CONTROLLER_ENGINE="$work/engine" CRF_CONTROLLER_HOOK_SOURCE="$work/hook.sh" \
   CRF_CONTROLLER_DOCKER="$work/docker" CRF_CONTROLLER_POLL_SECONDS=0.05 \
   CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY=2 CRF_CONTROLLER_RETRY_MIN_POLLS=2 CRF_CONTROLLER_RETRY_MAX_POLLS=4 \
+  CRF_CONTROLLER_STOP_WAIT_SECONDS=2 CRF_CONTROLLER_STOP_POLL_SECONDS=0.05 \
     bash controller/entrypoint.sh >>"$work/log" 2>&1 &
   pid=$!
 }
 terminate() { kill -TERM "$pid"; wait "$pid" || true; pid=""; }
 reset() {
-  rm -rf -- "$work/config" "$work/control" "$work/run" "$work/calls" "$work/start-rc" \
+  rm -rf -- "$work/config" "$work/control" "$work/run" "$work/drain-config" "$work/calls" "$work/start-rc" "$work/stop-rc" \
     "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image" "$work/no-self" "$work/probe-image-env"
   mkdir -p "$work/config"
 }
@@ -93,15 +97,90 @@ config 'CI_PROVIDER="github"'
 wait_for "$work/control/state" running
 [ -x "$work/run/host-helpers/runner-job-cleanup.sh" ] || fail "hook not staged"
 [ -s "$work/control/heartbeat" ] || fail "no heartbeat"
-echo stop >"$work/control/request"
+request_id=0123456789abcdef0123456789abcdef
+mkdir "$work/drain-config"
+printf '%s\n' 'GH_APP_INSTALLATION_ID="222"' >"$work/drain-config/ci-runner-farm.cfg"
+printf '%s\n' 'stale' >"$work/run/drain-github-token"
+echo 75 >"$work/stop-rc"
+printf 'stop %s\n' "$request_id" >"$work/control/request"
+wait_for "$work/control/state" stopping
+wait_count stop-drained 1
+[ ! -e "$work/control/stop-result" ] || fail "reported completion while a runner was still draining"
+echo 0 >"$work/stop-rc"
 wait_for "$work/control/state" stopped
-wait_count stop 1
+wait_for "$work/control/stop-result" "$request_id stopped"
+wait_for "$work/drain-env" "$(printf '%s\n' "$work/drain-config" "$work/run/drain-github-token")"
+[ ! -e "$work/run/drain-github-token" ] || fail "drain credential cache remained"
+stop_calls="$(count stop-drained)"
 rm -f "$work/control/request"
 wait_count start 2
 wait_for "$work/control/state" running
 terminate
 [ "$(cat "$work/control/state")" = detached ] || fail "SIGTERM state is '$(cat "$work/control/state")'"
-[ "$(count stop)" = 1 ] || fail "SIGTERM stopped the runners"
+[ "$(count stop-drained)" = "$stop_calls" ] || fail "SIGTERM stopped the runners"
+
+# A replaced controller must honour a result for the retained request without
+# replaying the drain. A new ID still runs the drain, even after a failure.
+for outcome in stopped failed; do
+  reset
+  config 'CI_PROVIDER="github"'
+  mkdir "$work/control"
+  printf 'stop %s\n' "$request_id" >"$work/control/request"
+  printf '%s %s\n' "$request_id" "$outcome" >"$work/control/stop-result"
+  launch
+  case "$outcome" in
+    stopped) wait_for "$work/control/state" stopped ;;
+    failed) wait_for "$work/control/state" 'failed:runner drain incomplete (see the controller log)' ;;
+  esac
+  [ "$(count start)" = 0 ] || fail "restarted a settled farm"
+  [ "$(count stop-drained)" = 0 ] || fail "replayed a settled $outcome request"
+  retry_id=fedcba9876543210fedcba9876543210
+  printf 'stop %s\n' "$retry_id" >"$work/control/request"
+  wait_for "$work/control/stop-result" "$retry_id stopped"
+  [ "$(count stop-drained)" = 1 ] || fail "did not drain exactly once for the new request"
+  terminate
+done
+
+# Malformed receipts cannot settle a request that Core still sees as pending.
+for fixture in truncated extra-newline symlink symlink-to-directory; do
+  reset
+  config 'CI_PROVIDER="github"'
+  mkdir "$work/control"
+  printf 'stop %s\n' "$request_id" >"$work/control/request"
+  case "$fixture" in
+    truncated) printf '%s stopped' "$request_id" >"$work/control/stop-result" ;;
+    extra-newline) printf '%s stopped\n\n' "$request_id" >"$work/control/stop-result" ;;
+    symlink)
+      printf '%s stopped\n' "$request_id" >"$work/linked-stop-result"
+      ln -s "$work/linked-stop-result" "$work/control/stop-result"
+      ;;
+    symlink-to-directory)
+      mkdir -p "$work/linked-stop-directory"
+      ln -s "$work/linked-stop-directory" "$work/control/stop-result"
+      ;;
+  esac
+  launch
+  wait_count stop-drained 1
+  printf '%s stopped\n' "$request_id" >"$work/expected-stop-result"
+  for _ in $(seq 1 100); do
+    [ ! -L "$work/control/stop-result" ] && cmp -s "$work/control/stop-result" "$work/expected-stop-result" && break
+    sleep 0.05
+  done
+  if [ -L "$work/control/stop-result" ] || ! cmp -s "$work/control/stop-result" "$work/expected-stop-result"; then
+    fail "did not replace $fixture with a complete result"
+  fi
+  terminate
+done
+
+reset
+config 'CI_PROVIDER="github"'
+mkdir -p "$work/control/stop-result"
+printf 'stop %s\n' "$request_id" >"$work/control/request"
+launch
+wait_for "$work/control/state" "failed:cannot publish runner drain result for $request_id"
+[ -z "$(find "$work/control/stop-result" -mindepth 1 -print -quit)" ] || fail "moved the receipt inside a directory"
+[ "$(count stop-drained)" = 1 ] || fail "replayed an unpublished result without a retry"
+terminate
 
 # 2.
 reset
@@ -109,7 +188,9 @@ config 'CI_PROVIDER="github"'
 mkdir -p "$work/control"; echo stop >"$work/control/request"
 launch
 wait_for "$work/control/state" stopped
-wait_count stop 1
+wait_count stop-drained 1
+wait_for "$work/control/stop-result" "stop stopped"
+wait_for "$work/drain-env" "$(printf '%s\n' "$work/config" "$work/run/drain-github-token")"
 [ "$(count start)" = 0 ] || fail "started while a stop was requested"
 terminate
 
@@ -120,7 +201,7 @@ echo 1 >"$work/start-rc"
 launch
 wait_for "$work/control/state" "failed:engine start failed, retrying (see the controller log)"
 wait_count start 2
-[ "$(count stop)" = 0 ] || fail "a failed start stopped runners"
+[ "$(count stop-drained)" = 0 ] || fail "a failed start stopped runners"
 echo 0 >"$work/start-rc"
 wait_for "$work/control/state" running
 terminate
@@ -135,7 +216,7 @@ wait_count lifecycle-status 2
 [ "$(count lifecycle-start)" = 0 ] || fail "started the daemon with no runners"
 echo abc123 >"$work/managed"
 wait_for "$work/control/state" "degraded:lifecycle daemon is not running"
-[ "$(count stop)" = 0 ] || fail "a missing daemon stopped runners"
+[ "$(count stop-drained)" = 0 ] || fail "a missing daemon stopped runners"
 touch "$work/lifecycle-start-fixes"
 wait_for "$work/control/state" running
 terminate

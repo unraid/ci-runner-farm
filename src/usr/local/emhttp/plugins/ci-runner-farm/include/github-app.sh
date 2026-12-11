@@ -17,7 +17,7 @@
 # Sourced by runner-farm.sh before credentials are first loaded.
 
 GITHUB_APP_KEY_FILE="${CFGDIR}/github-app-key.pem"
-GITHUB_APP_TOKEN_FILE="${RUNDIR}/github-token"
+GITHUB_APP_TOKEN_FILE="${CRF_GITHUB_APP_TOKEN_FILE:-${RUNDIR}/github-token}"
 GITHUB_APP_REFRESH_SECONDS=900
 GITHUB_APP_RETRY_SECONDS=30
 GITHUB_APP_MODE=false

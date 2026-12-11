@@ -1,6 +1,6 @@
 # Reproducible Linux check environment for macOS and other non-Unraid hosts.
 # Build context is the repository root; tests/run-linux-checks.sh drives it.
-FROM golang:1.26.11@sha256:957952ae74dc010608717144399a59a2c6e82ea03d63be1c7ff6577c5a135f93 AS go-toolchain
+FROM golang:1.26.12@sha256:2c0eaf6743e8e92dbd002be17345b4abe0579a4c76cb393d2bd7cf1c6d23f8bb AS go-toolchain
 FROM ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5616c189cf7e38db7e82f5c538ea
 
 COPY --from=go-toolchain /usr/local/go /usr/local/go

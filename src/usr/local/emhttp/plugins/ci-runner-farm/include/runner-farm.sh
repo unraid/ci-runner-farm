@@ -44,6 +44,7 @@ GH_SCOPE="repo"                       # repo | org
 GH_OWNER="unraid"
 GH_REPOS="unraid/repo-a unraid/repo-b"
 RUNNER_GROUP=""
+RUNNER_DRAIN_GROUP_ID=""            # non-default GitHub org group with no repositories
 GITLAB_URL="https://gitlab.com"       # GitLab.com or a self-managed base URL
 GITLAB_RUNNER_IMAGE="gitlab/gitlab-runner:alpine" # official persistent manager image
 GITLAB_PROJECTS=""                    # optional space-separated paths for advisory API telemetry
@@ -190,7 +191,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HISTORY_FILE="${CRF_HISTORY_FILE:-${CFGDIR}/recommendations.history}"
 
 # Allowlist of keys the settings page may set. load_cfg only ever assigns these.
-CFG_KEYS="CI_PROVIDER GH_SCOPE GH_OWNER GH_REPOS RUNNER_GROUP GH_APP_ID GH_APP_INSTALLATION_ID GITLAB_URL GITLAB_RUNNER_IMAGE GITLAB_PROJECTS GITLAB_SHUTDOWN_TIMEOUT \
+CFG_KEYS="CI_PROVIDER GH_SCOPE GH_OWNER GH_REPOS RUNNER_GROUP RUNNER_DRAIN_GROUP_ID GH_APP_ID GH_APP_INSTALLATION_ID GITLAB_URL GITLAB_RUNNER_IMAGE GITLAB_PROJECTS GITLAB_SHUTDOWN_TIMEOUT \
 GITLAB_ALLOWED_IMAGES GITLAB_ALLOWED_SERVICES GITLAB_PULL_POLICY GITLAB_SHM_SIZE \
 RUNNER_COUNT RUNNER_LABELS RUNNER_MODE RUNNER_POOLS ELASTIC_POOLS QUEUED_POOLS DOCKER_CACHE_MIN_FREE_PERCENT DOCKER_CACHE_BUILDERS DOCKER_JOB_PRUNE DOCKER_STORE_BUDGET_GIB RETIRED_STORE_CLEANUP RUNNER_IMAGE_PRUNE PODMAN_POOL_STORAGE STORAGE_START_GUARD STORAGE_START_MIN_BYTES STORAGE_START_MIN_INODES \
 RUNNER_CPUS CPU_PINNING CPU_PINNING_WHOLE_CORES RUNNER_MEMORY CACHE_ROOT WORK_TMPFS_SIZE USER_SHARE_MOUNTS IMAGE_SOURCE IMAGE EPHEMERAL \
@@ -217,6 +218,7 @@ IMAGE_DRAIN_TIMEOUT GITLAB_SHUTDOWN_TIMEOUT GITLAB_SHM_SIZE DOCKER_CACHE_MIN_FRE
 # and only for keys on the allowlist above.
 load_cfg() {
   # Omitting an optional policy is an explicit opt-out on daemon reload.
+  RUNNER_DRAIN_GROUP_ID=""
   DOCKER_CACHE_BUILDERS=""
   DOCKER_JOB_PRUNE="false"
   DOCKER_STORE_BUDGET_GIB="0"
@@ -3671,6 +3673,7 @@ cleanup_orphan_github_validations() {
 # token — so a later Start rebuilds the container with its cache warm; only the
 # container is removed here, not the cached layers.
 cmd_stop() {
+  local mode="${1:-legacy}"
   # Cancel every process that can create fleet resources before examining the
   # current Docker state. In particular, a sleeping boot worker must not wake
   # after Stop/uninstall and recreate the farm from retained credentials.
@@ -3680,13 +3683,33 @@ cmd_stop() {
   imageupdate_stop || return 1
   lifecycle_stop || return 1
   reconcile_stop || return 1
-  quiesce_gitlab_managers_for_stop || return 1
-  local names c remaining remaining_managers stop_failed=0
+  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc
+  if [ "$mode" = legacy ]; then
+    quiesce_gitlab_managers_for_stop || return 1
+  fi
   names="$(managed_names)" \
     || { err "could not enumerate managed runners before stop"; return 1; }
+  if [ "$mode" = drained ]; then
+    github_drain_recover || { err "could not recover interrupted runner cleanup"; return 1; }
+    # No global cleanup until every runner has left routing and stopped.
+    while IFS= read -r c; do
+      [ -n "$c" ] || continue
+      rc=0
+      github_drain_runner "$c" || rc=$?
+      case "$rc" in
+        0) ;;
+        75) drain_waiting=1 ;;
+        *) stop_failed=1 ;;
+      esac
+    done <<< "$names"
+    [ "$stop_failed" -eq 0 ] || return 1
+    [ "$drain_waiting" -eq 0 ] || return 75
+    names="$(managed_names)" || return 1
+  fi
   if [ -z "$names" ]; then
     log "no managed runners running"
   else
+    [ "$mode" != drained ] || { err "runner ownership changed during drain"; return 1; }
     while IFS= read -r c; do
       [ -n "$c" ] || continue
       log "stopping $c (graceful deregister)"
@@ -3704,6 +3727,9 @@ cmd_stop() {
   if [ -n "$remaining_managers" ]; then
     err "runner managers remain after stop: $(printf '%s' "$remaining_managers" | tr '\n' ' ')"
     return 1
+  fi
+  if [ "$mode" = drained ]; then
+    github_drain_recover || { err "runner cleanup remains unresolved"; return 1; }
   fi
   # A manager deleted manually outside this transaction can leave the only
   # reusable token/system-ID pair capable of exact manager-only unregister.
@@ -5708,6 +5734,7 @@ case "${1:-status}" in
   boot-autostart)   cmd_boot_autostart ;;
   docker-stopping)  cmd_docker_stopping ;;
   stop)         with_fleet_lock wait cmd_stop ;;
+  stop-drained) with_fleet_lock wait cmd_stop drained ;;
   restart)      with_fleet_lock wait cmd_restart ;;
   mirror-up)    with_fleet_lock wait cmd_mirror_up ;;
   scale)        with_fleet_lock wait cmd_scale "${2:?usage: scale <N>}" ;;

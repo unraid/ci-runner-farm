@@ -812,6 +812,250 @@ github_registration_token() {
     | sed 's/.*"\([^"]*\)"$/\1/'
 }
 
+# A successful, complete name-filtered inventory distinguishes absence from a
+# permission error. Do not treat a failed request as an unregistered runner.
+github_drain_registration() {
+  local base="$1" name="$2"
+  GH_API_NO_CACHE=1 gh_api GET "${base}/actions/runners?per_page=100&name=$(urlencode "$name")" |
+    php -r '
+      $data = json_decode(stream_get_contents(STDIN));
+      $rows = $data->runners ?? null;
+      if (!is_array($rows) || ($data->total_count ?? null) !== count($rows)) exit(1);
+      foreach ($rows as $row) {
+        if (!is_string($row->name ?? null) || $row->name === ""
+            || !is_int($row->id ?? null) || $row->id <= 0 || !is_bool($row->busy ?? null)
+            || !in_array($row->status ?? null, ["online", "offline"], true)) exit(1);
+      }
+      $matches = array_values(array_filter($rows, fn($row) => $row->name === $argv[1]));
+      if (count($matches) === 0) { echo "absent"; exit(0); }
+      if (count($matches) !== 1) exit(1);
+      $row = $matches[0];
+      printf("%d %s", $row->id, $row->busy ? "busy" : "idle");
+    ' -- "$name"
+}
+
+github_drain_group_access_closed() {
+  local group="$1"
+  GH_API_NO_CACHE=1 gh_api GET "$group" | php -r '
+    $group = json_decode(stream_get_contents(STDIN), true);
+    exit(($group["id"] ?? null) === (int) $argv[1]
+      && ($group["default"] ?? null) === false && ($group["inherited"] ?? null) === false
+      && ($group["visibility"] ?? null) === "selected"
+      && ($group["allows_public_repositories"] ?? null) === false ? 0 : 1);
+  ' -- "${group##*/}" || return 1
+  GH_API_NO_CACHE=1 gh_api GET "$group/repositories?per_page=1" | php -r '
+    $access = json_decode(stream_get_contents(STDIN));
+    exit(($access->total_count ?? null) === 0 && ($access->repositories ?? null) === [] ? 0 : 1);
+  '
+}
+
+# Return 0 for a verified member, 1 for a verified non-member, 2 for unknown.
+github_drain_group_member() {
+  local group="$1" runner_id="$2" name="$3" page response result count found
+  for ((page=1; page<=GITHUB_LIST_PAGE_LIMIT; page++)); do
+    response="$(GH_API_NO_CACHE=1 gh_api GET "$group/runners?per_page=100&page=$page")" || return 2
+    result="$(printf '%s\n' "$response" | php -r '
+      $data = json_decode(stream_get_contents(STDIN));
+      $rows = $data->runners ?? null;
+      $total = $data->total_count ?? null;
+      if (!is_array($rows) || !is_int($total) || $total < 0) exit(1);
+      $found = false;
+      foreach ($rows as $row) {
+        if (($row->id ?? null) !== (int) $argv[1]) continue;
+        if (($row->name ?? null) !== $argv[2]) exit(1);
+        $found = true;
+      }
+      printf("%d %s", $total, $found ? "found" : "missing");
+    ' -- "$runner_id" "$name")" || return 2
+    read -r count found <<< "$result"
+    [ "$found" != found ] || return 0
+    [ "$count" -gt "$((page * 100))" ] || return 1
+  done
+  return 2
+}
+
+# Only read routing identity from the immutable container. Token values must
+# stay out of logs and argument lists.
+github_drain_runner_base() {
+  local id="$1" entry scope="" owner="" repo="" environment
+  environment="$(timeout 10 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id")" || return 1
+  while IFS= read -r entry; do
+    case "$entry" in
+      RUNNER_SCOPE=*) scope="${entry#*=}" ;;
+      ORG_NAME=*) owner="${entry#*=}" ;;
+      REPO_URL=https://github.com/*) repo="${entry#REPO_URL=https://github.com/}" ;;
+    esac
+  done <<< "$environment"
+  case "$scope" in
+    org)
+      [[ "$owner" =~ ^[a-zA-Z0-9-]+$ ]] && [ "$owner" = "$GH_OWNER" ] && [ "$GH_SCOPE" = org ] || return 1
+      printf '/orgs/%s\n' "$owner"
+      ;;
+    repo)
+      [[ "$repo" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]] && [ "$GH_SCOPE" = repo ] || return 1
+      printf '/repos/%s\n' "$repo"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+github_drain_records_dir() {
+  local root dir
+  root="$(crf_safe_cache_root)" || return 1
+  dir="$root/.controller/drain"
+  [ "$(realpath -m -- "$dir")" = "$dir" ] || return 1
+  install -d -m 0700 -- "$dir" || return 1
+  printf '%s\n' "$dir"
+}
+
+github_drain_record() {
+  local path="$1" record="$2" tmp
+  tmp="$(umask 077; mktemp "${path%/*}/.drain.XXXXXX")" || return 1
+  if ! printf '%s\n' "$record" >"$tmp" || ! mv -f -- "$tmp" "$path"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  sync -f "${path%/*}"
+}
+
+github_purge_drained_storage() {
+  local slot="$1" root path
+  root="$(crf_safe_cache_root)" || return 1
+  path="$root/docker/$slot"
+  [ "$(realpath -m -- "$path")" = "$path" ] || return 1
+  if [ -e "$path" ]; then github_pooled_slot_unreferenced "$path" "$root" || return 1; fi
+  github_purge_runner_storage "$slot" "$root"
+}
+
+# If Docker removed a container before storage cleanup completed, finish
+# that exact retired slot. A different container or registration keeps the
+# record pending and prevents a false stopped result.
+github_drain_recover() {
+  local dir path id slot base name runner_id phase containers
+  dir="$(github_drain_records_dir)" || return 1
+  containers="$(timeout 10 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}')" || return 1
+  for path in "$dir"/*; do
+    [ -e "$path" ] || continue
+    id="${path##*/}"
+    [[ "$id" =~ ^[0-9a-f]{64}$ && -f "$path" && ! -L "$path" ]] || return 1
+    IFS='|' read -r slot base name runner_id phase < "$path" || return 1
+    [[ "$slot" =~ ^ci-runner-([0-9]+|[a-z][a-z0-9-]{0,23}-[0-9]+)$ ]] || return 1
+    if grep -q "^$id|" <<< "$containers"; then
+      grep -Fxq "$id|$slot" <<< "$containers" || return 1
+      continue
+    fi
+    case "$base" in
+      "/orgs/$GH_OWNER") [ "$GH_SCOPE" = org ] || return 1 ;;
+      /repos/*) [[ "$base" =~ ^/repos/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ && "$GH_SCOPE" = repo ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+    [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
+    [ "$phase" = retiring ] && ! grep -q "|$slot$" <<< "$containers" || return 1
+    [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
+    github_purge_drained_storage "$slot" || return 1
+    rm -- "$path" || return 1
+  done
+}
+
+# Run under the fleet lock after replacement workers have stopped. Preserve
+# live and uncertain owners. A stopped container retains the exact name
+# until we have verified the removal of its registration.
+github_drain_runner() {
+  local slot="$1" snapshot id provider parent base name state registration runner_id busy group membership retired_id
+  local record_dir record_path recorded_slot recorded_base recorded_name phase
+  local state_format='{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}'
+  snapshot="$(managed_runner_snapshot "$slot")" || return 1
+  IFS='|' read -r id provider _ <<< "$snapshot"
+  [ "$provider" = github ] || { err "unsupported provider in controller drain for $slot"; return 1; }
+  parent="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}' "$id")" || return 1
+  [ -n "$parent" ] && [ "net.unraid.plugin.workload.parent=$parent" = "${CRF_CONTAINER_PARENT_LABEL:-}" ] \
+    || { err "cannot verify controller ownership for $slot"; return 1; }
+  base="$(github_drain_runner_base "$id")" || { err "cannot verify registration scope for $slot"; return 1; }
+  name="$(timeout 10 docker inspect --format "{{index .Config.Labels \"$GITHUB_RUNNER_NAME_LABEL\"}}" "$id")" || return 1
+  case "$name" in
+    *-"$slot"|*-"$slot"-r[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) err "cannot verify runner identity for $slot"; return 1 ;;
+  esac
+  [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
+  state="$(timeout 10 docker inspect --format "$state_format" "$id")" || return 1
+  registration="$(github_drain_registration "$base" "$name")" \
+    || { err "cannot verify GitHub registration for $slot"; return 1; }
+  record_dir="$(github_drain_records_dir)" || return 1
+  record_path="$record_dir/$id"
+  [ ! -L "$record_path" ] || return 1
+  if [ -f "$record_path" ]; then
+    IFS='|' read -r recorded_slot recorded_base recorded_name runner_id phase < "$record_path" || return 1
+    [ "$recorded_slot|$recorded_base|$recorded_name" = "$slot|$base|$name" ] || return 1
+    [[ "$runner_id" = absent || "$runner_id" =~ ^[1-9][0-9]*$ ]] || return 1
+    case "$phase" in
+      draining) ;;
+      retiring)
+        case "$state" in 'created|false|false|false|0'|'exited|false|false|false|0') ;; *) return 1 ;; esac
+        ;;
+      *) return 1 ;;
+    esac
+    [ "$registration" = absent ] || [ "${registration%% *}" = "$runner_id" ] \
+      || { err "GitHub registration changed for $slot"; return 1; }
+  else
+    runner_id="${registration%% *}"
+    if [[ "$state" == running* && "$runner_id" == absent ]]; then return 75; fi
+    github_drain_record "$record_path" "$slot|$base|$name|$runner_id|draining" || return 1
+  fi
+  if [ "$state" = 'created|false|false|false|0' ]; then
+    [ "$registration" = absent ] || return 1
+  elif [ "$state" != 'exited|false|false|false|0' ]; then
+    [[ "$state" =~ ^running\|true\|false\|false\|[1-9][0-9]*$ ]] || return 75
+    [ "$registration" != absent ] || return 75
+    if [[ "$base" != /orgs/* || ! "${RUNNER_DRAIN_GROUP_ID:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+      log "waiting for $slot to exit; withdrawing a live runner requires an organization drain group"
+      return 75
+    fi
+    group="$base/actions/runner-groups/$RUNNER_DRAIN_GROUP_ID"
+    github_drain_group_access_closed "$group" \
+      || { err "GitHub drain group must be a private organization group with no repository access"; return 1; }
+    membership=0
+    github_drain_group_member "$group" "$runner_id" "$name" || membership=$?
+    case "$membership" in
+      0) ;;
+      1)
+        if ! GH_API_NO_CACHE=1 gh_api PUT "$group/runners/$runner_id" >/dev/null; then
+          # An ephemeral runner can finish and deregister during the move.
+          [ "$(github_drain_registration "$base" "$name")" = absent ] && return 75
+          return 1
+        fi
+        log "withdrew $slot from GitHub job routing; waiting for active work to finish"
+        return 75
+        ;;
+      *) return 1 ;;
+    esac
+    [ "$(github_drain_registration "$base" "$name")" = "$runner_id idle" ] || return 75
+    if ! timeout 10 docker top "$id" -eo pid,comm | awk '
+      NR==1 { if ($1 != "PID" || $2 != "COMMAND") bad=1; next }
+      NF < 2 || $1 !~ /^[0-9]+$/ { bad=1; next }
+      $2 == "Runner.Listener" { listeners++ }
+      $2 == "Runner.Worker" { workers++ }
+      END { exit(bad || listeners != 1 || workers != 0) }
+    '; then
+      return 75
+    fi
+    provider_stop_owned_runner "$slot" "$id" github || return 1
+    [ "$(timeout 10 docker inspect --format "$state_format" "$id")" = 'exited|false|false|false|0' ] || return 1
+  fi
+
+  registration="$(github_drain_registration "$base" "$name")" || return 1
+  if [ "$registration" != absent ]; then
+    read -r retired_id busy <<< "$registration"
+    [ "$retired_id" = "$runner_id" ] || { err "GitHub registration changed for $slot"; return 1; }
+    [ "$busy" = idle ] || return 75
+    GH_API_NO_CACHE=1 gh_api DELETE "$base/actions/runners/$runner_id" >/dev/null || return 1
+    [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
+  fi
+  github_drain_record "$record_path" "$slot|$base|$name|$runner_id|retiring" || return 1
+  timeout 30 docker rm "$id" >/dev/null || return 1
+  github_purge_drained_storage "$slot" || return 1
+  rm -- "$record_path"
+}
+
 # Prove that the long-lived PAT can mint a token for the replacement target
 # without retaining that short-lived token in Docker argv. A recycle can spend
 # many hours draining an old GitLab manager, so the real registration token is
@@ -1058,9 +1302,36 @@ github_registry_credentials() {
 
 # Reuse the native Docker reference inventory before retiring pooled stores.
 # This is an observation fence, not authority to clean an externally owned store.
+# Ignore the controller's own cache-root bind. Continue accounting for other
+# mounts on that controller, other containers, and the host mount table.
+github_drain_controller_exclusion() {
+  local directory="$1" root="$2" id="${CRF_CONTROLLER_CONTAINER_ID:-}" owner labels mounts source dest canonical target
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  owner="${CRF_CONTAINER_PARENT_LABEL#*=}"
+  labels="$(timeout -k 2 10 docker inspect -f '{{.Id}}|{{index .Config.Labels "net.unraid.plugin.id"}}/{{index .Config.Labels "net.unraid.plugin.workload.id"}}' "$id")" || return 1
+  [ "$labels" = "$id|$owner" ] || return 1
+  mounts="$(timeout -k 2 10 docker inspect -f '{{range .Mounts}}{{printf "%s|%s\n" .Source .Destination}}{{end}}' "$id")" || return 1
+  while IFS='|' read -r source dest; do
+    [ -n "$source" ] || continue
+    canonical="$(realpath -m -- "$source")" || return 1
+    [[ "$dest" = /* ]] || return 1
+    target="$(realpath -m -- "$dest")" || return 1
+    if crf_mount_destinations_overlap "$directory" "$canonical" ||
+      crf_mount_destinations_overlap "$directory" "$target"; then
+      [ "$source" = "$root" ] && [ "$dest" = "$root" ] || return 1
+    fi
+  done <<< "$mounts"
+  printf '%s\n' "$id"
+}
+
 github_pooled_slot_unreferenced() {
-  local directory="$1" references kind path
-  references="$(crf_docker_storage_references)" \
+  local directory="$1" drain_root="${2:-}" references kind path excluded=""
+  if [ -n "$drain_root" ]; then
+    excluded="$(github_drain_controller_exclusion "$directory" "$drain_root")" \
+      || { err "Cannot verify the controller's cache mount; preserving it"; return 1; }
+  fi
+  references="$(crf_docker_storage_references "$excluded")" \
     || { err "Cannot verify pooled slot storage references; preserving it"; return 1; }
   while IFS='|' read -r kind path; do
     [ -n "$path" ] || continue
@@ -1078,8 +1349,9 @@ github_pooled_slot_unreferenced() {
   done <<< "$references"
 }
 
-# Delete workspaces that earlier resets moved aside. Removal never follows
-# symlinks or crosses into another filesystem.
+# Delete workspaces that earlier resets moved aside. Use the same verified
+# controller cache bind exclusion as retirement, including on later sweeps.
+# Removal never follows symlinks or crosses into another filesystem.
 github_work_trash_sweep() {
   local root trash pass entry
   root="$(crf_safe_cache_root)" || return 1
@@ -1089,7 +1361,7 @@ github_work_trash_sweep() {
     [ -n "$(find "$trash" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] || return 0
     while IFS= read -r -d '' entry; do
       if [ -e "$entry/podman-root" ] || [ -e "$entry/podman-runner" ]; then
-        github_pooled_slot_unreferenced "$entry" || continue
+        github_pooled_slot_unreferenced "$entry" "$root" || continue
       fi
       rm -rf --one-file-system -- "$entry" 2>/dev/null || true
     done < <(find "$trash" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
@@ -1465,7 +1737,7 @@ github_start_one_steps() {
 }
 
 github_remove_runner() {
-  local c="$1" purge="${2:-true}" root directory failed=0
+  local c="$1" purge="${2:-true}" failed=0
   # GitHub rejects DELETE for an online/busy runner. Stop/remove first so its
   # listener is offline, then delete the now-offline registration host-side.
   # A failed stop/remove can leave the listener accepting or executing work.
@@ -1477,30 +1749,36 @@ github_remove_runner() {
   github_deregister_runner_api "$c" "$rname" || failed=1
   crf_timing_mark deregister
   if [ "$purge" = true ]; then
-    root="$(crf_safe_cache_root)" || { err "refusing GitHub runner cleanup under unsafe CACHE_ROOT '$CACHE_ROOT'"; return 1; }
-    case "$c" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
-    directory="$root/work/$c"
-    # Large slot trees are moved aside and deleted in the background, so a
-    # removal does not hold fleet.lock for minutes. A tree that cannot be
-    # moved safely is deleted in place, as before.
-    # Retire pooled stores even if the setting was disabled after allocation.
-    # Legacy workspaces keep their preexisting lifetime.
-    if [ -e "$directory/podman-root" ] || [ -L "$directory/podman-root" ] \
-      || [ -e "$directory/podman-runner" ] || [ -L "$directory/podman-runner" ]; then
-      [ ! -L "$directory" ] && [ "$(realpath -e -- "$directory")" = "$directory" ] || return 1
-      github_pooled_slot_unreferenced "$directory" || return 1
-      if [ "${CRF_PURGE_INPLACE:-0}" != 1 ] && crf_stage_aside "$directory" "$root/work/.trash" "$c"; then
-        github_work_trash_sweep_async
-      else
-        rm -rf --one-file-system -- "$directory" || return 1
-      fi
-    fi
-    # CRF_PURGE_INPLACE=1 asks for the space now (pressure cleanup).
-    if [ "${CRF_PURGE_INPLACE:-0}" != 1 ] && crf_stage_aside "$root/docker/$c" "$root/docker-evicted" "$c"; then
-      [ ! -d "$root/docker-evicted" ] || layer_integrity_reap_evicted "$root/docker-evicted"
+    github_purge_runner_storage "$c" || failed=1
+  fi
+  return "$failed"
+}
+
+github_purge_runner_storage() {
+  local c="$1" drain_root="${2:-}" root directory failed=0
+  root="$(crf_safe_cache_root)" || { err "refusing GitHub runner cleanup under unsafe CACHE_ROOT '$CACHE_ROOT'"; return 1; }
+  case "$c" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  directory="$root/work/$c"
+  # Large slot trees are moved aside and deleted in the background, so a
+  # removal does not hold fleet.lock for minutes. A tree that cannot be
+  # moved safely is deleted in place, as before.
+  # Retire pooled stores even if the setting was disabled after allocation.
+  # Legacy workspaces keep their preexisting lifetime.
+  if [ -e "$directory/podman-root" ] || [ -L "$directory/podman-root" ] \
+    || [ -e "$directory/podman-runner" ] || [ -L "$directory/podman-runner" ]; then
+    [ ! -L "$directory" ] && [ "$(realpath -e -- "$directory")" = "$directory" ] || return 1
+    github_pooled_slot_unreferenced "$directory" "$drain_root" || return 1
+    if [ "${CRF_PURGE_INPLACE:-0}" != 1 ] && crf_stage_aside "$directory" "$root/work/.trash" "$c"; then
+      github_work_trash_sweep_async
     else
-      rm -rf "$root/docker/$c" 2>/dev/null || failed=1
+      rm -rf --one-file-system -- "$directory" || return 1
     fi
+  fi
+  # CRF_PURGE_INPLACE=1 asks for the space now (pressure cleanup).
+  if [ "${CRF_PURGE_INPLACE:-0}" != 1 ] && crf_stage_aside "$root/docker/$c" "$root/docker-evicted" "$c"; then
+    [ ! -d "$root/docker-evicted" ] || layer_integrity_reap_evicted "$root/docker-evicted"
+  else
+    rm -rf "$root/docker/$c" 2>/dev/null || failed=1
   fi
   return "$failed"
 }
