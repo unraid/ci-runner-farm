@@ -45,14 +45,14 @@ organization-scoped GitHub App with write access to self-hosted runners.
 Both ephemeral and persistent organization runners can use this group.
 Repository-scoped runners must exit before the controller can remove them.
 The Stop request also fences creation and restart of any runner while the
-controller waits for the fleet lock. Start checks that the configured
-organization drain group currently has no repository access.
+controller waits for the fleet lock. For organization runners, Start checks
+that the configured drain group currently has no repository access.
 
 Core passes its mounted cache folder as `CRF_BOUND_CACHE_ROOT`. The Docker
 wrapper adds that path to the controller-created containers' ownership labels.
 If the saved runtime snapshot points elsewhere, restore the previous binding
 and Stop before changing the folder. Stop any older fleet with its current
-controller before switching images or migrating from Unraid 7.
+controller before switching images or migrating from the host package.
 
 If the 15-minute drain runs out of time, it keeps the stop request and
 leaves unfinished runners in place. Retry Stop after resolving the reported
@@ -84,7 +84,7 @@ leaves them unset, so it keeps the defaults.
 | `CRF_HISTORY_FILE` | `<CACHE_ROOT>/.controller/recommendations.history` | Recommendation history on the bound pool folder. |
 
 Core's broker grant gives the controller the Docker socket, the host network
-and the host PID namespace, but no `/dev/kvm` and a private cgroup namespace
+and the host PID namespace, but no `/dev/kvm` and a private cgroup namespace.
 With `CRF_HOST_VIEW=docker`:
 
 - **KVM.** For runners with the `kvm` label, the engine runs a short-lived

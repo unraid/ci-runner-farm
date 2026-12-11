@@ -508,7 +508,7 @@ host() { hostname -s; }
 
 # CRF_HOST_VIEW selects how the engine learns host facts:
 #   host    (default) reads them directly: /dev/kvm, and runner CPU time from
-#           the host cgroup tree. The Unraid 7 package runs this way.
+#           the host cgroup tree. The host package runs this way.
 #   docker  learns them only through the Docker socket. The containerized controller
 #           (controller/entrypoint.sh) sets it: Core's broker grant gives that
 #           container no /dev/kvm and a private cgroup namespace. /dev/kvm is
@@ -3516,7 +3516,7 @@ cmd_start() {
   validate_runner_mode || { err "$POOL_CONFIG_ERROR"; return 1; }
   local start_failed=0
   pool_tokens_ready || { err "one or more required $(provider_token_name) credentials are missing or invalid"; return 1; }
-  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CI_PROVIDER" = github ] && [ "$GH_SCOPE" = org ]; then
     github_validate_drain_route || return 1
   fi
   if [ "$CI_PROVIDER" = gitlab ] && ! pool_mode_enabled; then gitlab_validate_settings || return 1; fi

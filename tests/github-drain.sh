@@ -177,6 +177,33 @@ if github_validate_drain_route; then
 fi
 rm "$work/public"
 
+# The controller's startup preflight only checks the drain group for GitHub
+# organization runners. Repository registrations can still wait for exit.
+# The fixture stops at provisioning, after the route decision.
+# shellcheck disable=SC2329
+(
+  runner_starts_allowed() { return 0; }
+  validate_runner_mode() { return 0; }
+  pool_tokens_ready() { return 0; }
+  pool_mode_enabled() { return 1; }
+  gitlab_validate_settings() { return 0; }
+  public_repo_problem() { return 0; }
+  gitlab_assert_no_orphan_manager_configs() { return 0; }
+  managed_names() { return 0; }
+  provision_preflight() { touch "$work/provisioning"; return 1; }
+  github_validate_drain_route() { touch "$work/checked-route"; return 1; }
+
+  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=org CI_PROVIDER=github cmd_start && exit 1
+  test -e "$work/checked-route" && test ! -e "$work/provisioning" || exit 1
+  rm -- "$work/checked-route"
+  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=github cmd_start && exit 1
+  test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
+  rm -- "$work/provisioning"
+  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=gitlab cmd_start && exit 1
+  test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
+  rm -- "$work/provisioning"
+)
+
 # Existing runners may only be adopted through the same Core cache binding.
 export CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work"
 controller_verify_runner_storage "$TEST_SLOT"
