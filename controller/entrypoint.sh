@@ -170,49 +170,75 @@ stop_result() {
   printf '%s %s\n' "$1" "$2" >"$tmp" && mv -f -- "$tmp" "$CRF_CONTROL_DIR/stop-result"
 }
 
+# A named request keeps its result across controller replacement. Only a
+# request with no result needs recovery, and an explicit retry has a new ID.
+settled_stop() {
+  local id="$1" result
+  [[ "$id" =~ ^[0-9a-f]{32}$ ]] || return 1
+  result="$(head -c 64 -- "$CRF_CONTROL_DIR/stop-result" 2>/dev/null)" || return 1
+  case "$result" in
+    "$id stopped") printf '%s' stopped ;;
+    "$id failed") printf '%s' failed ;;
+    *) return 1 ;;
+  esac
+}
+
 clear_drain_token() {
   rm -f -- "$DRAIN_TOKEN_FILE" "$DRAIN_TOKEN_FILE.expires" "$DRAIN_TOKEN_FILE.retry" "$DRAIN_TOKEN_FILE.refresh"
+}
+
+complete_stop() {
+  local intent="$1" id="${1#stop }" rc deadline remaining outcome
+  if outcome="$(settled_stop "$id")"; then
+    report_stop_state "$outcome"
+    return
+  fi
+
+  deadline=$((SECONDS + STOP_WAIT_SECONDS))
+  outcome="failed"
+  state "stopping"
+  # A new request can change the App or its installation. Keep the drain
+  # cache separate from the live process and clear it before every retry.
+  if clear_drain_token; then
+    while [ "$(request)" = "$intent" ]; do
+      remaining=$((deadline - SECONDS))
+      [ "$remaining" -gt 0 ] || break
+      rc=0
+      # An unfinished runner and its registration survive a timed-out pass.
+      engine stop-drained "$remaining" || rc=$?
+      case "$rc" in
+        0) outcome="stopped"; break ;;
+        75)
+          [ "$SECONDS" -lt "$deadline" ] || break
+          sleep "$STOP_POLL_SECONDS" & wait $!
+          heartbeat
+          ;;
+        *) break ;;
+      esac
+    done
+  fi
+  clear_drain_token || outcome="failed"
+  report_stop_state "$outcome"
+  stop_result "$id" "$outcome"
 }
 
 # The engine closes local admission and removes only runners that have
 # completed work. A waiting or failed drain leaves the stop request in effect.
 stop_fleet() {
-  local intent id rc deadline remaining outcome
+  local intent
   while intent="$(request)"; is_stop_request "$intent"; do
-    id="${intent#stop }"
-    deadline=$((SECONDS + STOP_WAIT_SECONDS))
-    outcome="failed"
-    state "stopping"
-    # A new request can change the App or its installation. Keep the drain
-    # cache separate from the live process and clear it before every retry.
-    if clear_drain_token; then
-      while [ "$(request)" = "$intent" ]; do
-        remaining=$((deadline - SECONDS))
-        [ "$remaining" -gt 0 ] || break
-        rc=0
-        # An unfinished runner and its registration survive a timed-out pass.
-        engine stop-drained "$remaining" || rc=$?
-        case "$rc" in
-          0) outcome="stopped"; break ;;
-          75)
-            [ "$SECONDS" -lt "$deadline" ] || break
-            sleep "$STOP_POLL_SECONDS" & wait $!
-            heartbeat
-            ;;
-          *) break ;;
-        esac
-      done
-    fi
-    clear_drain_token || outcome="failed"
-    if [ "$outcome" = stopped ]; then
-      state "stopped"
-    else
-      state "failed:runner drain incomplete (see the controller log)"
-    fi
-    stop_result "$id" "$outcome"
+    complete_stop "$intent"
     while [ "$(request)" = "$intent" ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
   done
   exec "$0"
+}
+
+report_stop_state() {
+  if [ "$1" = stopped ]; then
+    state "stopped"
+  else
+    state "failed:runner drain incomplete (see the controller log)"
+  fi
 }
 
 # The /dev/kvm probe runs from this controller's own image, which is small and

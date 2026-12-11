@@ -119,6 +119,28 @@ terminate
 [ "$(cat "$work/control/state")" = detached ] || fail "SIGTERM state is '$(cat "$work/control/state")'"
 [ "$(count stop-drained)" = "$stop_calls" ] || fail "SIGTERM stopped the runners"
 
+# A replaced controller must honour a result for the retained request without
+# replaying the drain. A new ID still runs the drain, even after a failure.
+for outcome in stopped failed; do
+  reset
+  config 'CI_PROVIDER="github"'
+  mkdir "$work/control"
+  printf 'stop %s\n' "$request_id" >"$work/control/request"
+  printf '%s %s\n' "$request_id" "$outcome" >"$work/control/stop-result"
+  launch
+  case "$outcome" in
+    stopped) wait_for "$work/control/state" stopped ;;
+    failed) wait_for "$work/control/state" 'failed:runner drain incomplete (see the controller log)' ;;
+  esac
+  [ "$(count start)" = 0 ] || fail "restarted a settled farm"
+  [ "$(count stop-drained)" = 0 ] || fail "replayed a settled $outcome request"
+  retry_id=fedcba9876543210fedcba9876543210
+  printf 'stop %s\n' "$retry_id" >"$work/control/request"
+  wait_for "$work/control/stop-result" "$retry_id stopped"
+  [ "$(count stop-drained)" = 1 ] || fail "did not drain exactly once for the new request"
+  terminate
+done
+
 # 2.
 reset
 config 'CI_PROVIDER="github"'
