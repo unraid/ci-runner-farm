@@ -3267,8 +3267,11 @@ provision_preflight() {
 # a "try" that finds the lock busy records that it skipped.
 with_fleet_lock() {
   local mode="$1"; shift
-  local lock_conflict=1
+  local lock_conflict=1 lock_wait=20
   [ "$mode" != drain ] || lock_conflict=75
+  if [ "$mode" = stop ] && { legacy_drain_enabled || legacy_drain_pending; }; then
+    lock_wait=920
+  fi
   if [ "$mode" = try ]; then
     ( crf_fleet_lock_requested
       flock -n 8 || { crf_fleet_lock_timing busy "$1"; exit 0; }
@@ -3278,7 +3281,7 @@ with_fleet_lock() {
   else
     ( crf_fleet_lock_requested
       lock_status=0
-      flock --timeout 20 --conflict-exit-code "$lock_conflict" 8 || lock_status=$?
+      flock --timeout "$lock_wait" --conflict-exit-code "$lock_conflict" 8 || lock_status=$?
       if [ "$lock_status" -ne 0 ]; then
         if [ "$lock_status" -eq "$lock_conflict" ]; then
           crf_fleet_lock_timing busy "$1"
@@ -3379,8 +3382,10 @@ legacy_drain_wait() {
 
 legacy_drain_worker() {
   legacy_drain_lock_held && legacy_drain_pending || return 1
-  local action="$1"
+  local action="$1" ready="$2"
   case "$action" in stop|restart) ;; *) return 1 ;; esac
+  case "$ready" in "$RUNDIR"/.graceful-stop-ready.*) ;; *) return 1 ;; esac
+  [ -f "$ready" ] && [ ! -L "$ready" ] && printf 'ready\n' >"$ready" || return 1
   log "Graceful $action started."
   "cmd_$action" || { err "Graceful $action failed. Review the errors above."; return 1; }
   log "Graceful $action completed."
@@ -3396,12 +3401,24 @@ cmd_fleet_ui() {
 
   # Prepare the durable fence before returning to the web page. The worker
   # keeps the same open fleet-lock descriptor after the request returns.
-  local drain_log="$RUNDIR/graceful-stop.log"
+  local drain_log="$RUNDIR/graceful-stop.log" ready worker i
   legacy_drain_begin || return 1
   (umask 077; : >"$drain_log") || return 1
-  nohup "$0" legacy-drain-worker "$action" </dev/null >>"$drain_log" 2>&1 &
-  log "Graceful $action requested. Check the Fleet log for progress."
-  return 76
+  ready="$(umask 077; mktemp "$RUNDIR/.graceful-stop-ready.XXXXXX")" || return 1
+  nohup "$0" legacy-drain-worker "$action" "$ready" </dev/null >>"$drain_log" 2>&1 &
+  worker=$!
+  for ((i=0; i<40; i++)); do
+    if grep -Fxq ready "$ready"; then
+      rm -- "$ready"
+      log "Graceful $action requested. Check the Fleet log for progress."
+      return 76
+    fi
+    kill -0 "$worker" 2>/dev/null || break
+    sleep 0.05
+  done
+  rm -- "$ready"
+  err "Could not confirm that Graceful $action started. Check the Fleet log and retry."
+  return 1
 }
 
 # Operator convenience: (re)start the shared image cache + regenerate the runner DinD
@@ -3842,7 +3859,7 @@ cmd_stop() {
   imageupdate_stop || return 1
   lifecycle_stop || return 1
   reconcile_stop || return 1
-  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc
+  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc snapshot id provider
   if [ "$mode" = legacy ]; then
     quiesce_gitlab_managers_for_stop || return 1
   fi
@@ -3854,6 +3871,11 @@ cmd_stop() {
     # No global cleanup until every runner has left routing and stopped.
     while IFS= read -r c; do
       [ -n "$c" ] || continue
+      if legacy_drain_pending; then
+        snapshot="$(managed_runner_snapshot "$c")" || { stop_failed=1; continue; }
+        IFS='|' read -r id provider _ <<< "$snapshot"
+        [ "$provider" != gitlab ] || continue
+      fi
       rc=0
       github_drain_runner "$c" || rc=$?
       case "$rc" in
@@ -3865,6 +3887,18 @@ cmd_stop() {
     [ "$stop_failed" -eq 0 ] || return 1
     [ "$drain_waiting" -eq 0 ] || return 75
     names="$(managed_names)" || return 1
+    if legacy_drain_pending && [ -n "$names" ]; then
+      # A provider switch can leave GitLab managers running old jobs. Apply
+      # their normal graceful shutdown after all GitHub slots have drained.
+      quiesce_gitlab_managers_for_stop || return 1
+      while IFS= read -r c; do
+        snapshot="$(managed_runner_snapshot "$c")" || return 1
+        IFS='|' read -r id provider _ <<< "$snapshot"
+        [ "$provider" = gitlab ] || { err "runner ownership changed during drain"; return 1; }
+        remove_runner "$c" true "$id" "$provider" || return 1
+      done <<< "$names"
+      names="$(managed_names)" || return 1
+    fi
   fi
   if [ -z "$names" ]; then
     log "no managed runners running"
@@ -5899,12 +5933,12 @@ case "${1:-status}" in
   start)        with_fleet_lock wait cmd_start ;;
   boot-autostart)   cmd_boot_autostart ;;
   docker-stopping)  cmd_docker_stopping ;;
-  stop)         with_fleet_lock wait cmd_stop ;;
+  stop)         with_fleet_lock stop cmd_stop ;;
   stop-drained) with_fleet_lock drain cmd_stop drained ;;
   fleet-ui)     with_fleet_lock wait cmd_fleet_ui "${2:-}" ;;
-  legacy-drain-worker) legacy_drain_worker "${2:-}" ;;
+  legacy-drain-worker) legacy_drain_worker "${2:-}" "${3:-}" ;;
   legacy-drain-pass) legacy_drain_pass ;;
-  restart)      with_fleet_lock wait cmd_restart ;;
+  restart)      with_fleet_lock stop cmd_restart ;;
   mirror-up)    with_fleet_lock wait cmd_mirror_up ;;
   scale)        with_fleet_lock wait cmd_scale "${2:?usage: scale <N>}" ;;
   status)       cmd_status ;;

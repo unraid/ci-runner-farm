@@ -73,11 +73,13 @@ case "$3" in
     if [ -f "$TEST_ROOT/cache-label" ]; then cat "$TEST_ROOT/cache-label"; fi ;;
   *Mounts*)
     cat "$TEST_ROOT/runner-mounts" ;;
+  *HostConfig.Tmpfs*)
+    echo 'rw,exec,size=8g' ;;
   *workload.parent*)
     test ! -e "$TEST_ROOT/legacy-runner"
     printf '%s\n' "ci-runner-farm/controller" ;;
-  *runner-name*) printf '%s\n' "$TEST_RUNNER" ;;
-  *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
+  *runner-name*) if [ ! -e "$TEST_ROOT/old-runner-name" ]; then printf '%s\n' "$TEST_RUNNER"; fi ;;
+  *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" "RUNNER_NAME=$TEST_RUNNER" ;;
   *".State.Status"*)
     if [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
     elif [ -e "$TEST_ROOT/created" ]; then echo 'created|false|false|false|0'
@@ -414,4 +416,14 @@ rm "$work/worker"
 printf '%s\n' "$root" >"$work/cache-label"
 expect 0
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
+
+# A pre-upgrade, fixed-name runner with a temporary workspace and no cache
+# binds still retires its exact registration. It leaves slot storage alone.
+rm -- "$work/docker.log" "$work/removed" "$work/exited" "$work/moved" "$work/absent" "$work/cache-label"
+touch "$work/old-runner-name"
+: >"$work/runner-mounts"
+export TEST_RUNNER=example-ci-runner-1
+expect 75
+expect 0
+test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
 echo 'github drain: ok'

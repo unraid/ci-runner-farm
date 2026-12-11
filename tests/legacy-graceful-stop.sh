@@ -19,7 +19,14 @@ source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
 {
   cmd_start() { controller_admission_open && touch "$TEST_ROOT/restarted"; }
   crf_safe_cache_root() { printf '%s\n' "$CACHE_ROOT"; }
-  managed_names() { return 0; }
+  managed_names() {
+    if [ -f "$TEST_ROOT/mixed" ] && [ ! -f "$TEST_ROOT/gitlab-removed" ]; then echo ci-runner-1; fi
+  }
+  managed_runner_snapshot() { printf '%s|gitlab|manager|1|cfg\n' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; }
+  remove_runner() {
+    [ "$1" = ci-runner-1 ] && [ "$4" = gitlab ] && [ -f "$TEST_ROOT/ordinary-stop" ] || return 1
+    touch "$TEST_ROOT/gitlab-removed"
+  }
   docker() { [ "$1" = ps ]; }
   boot_autostart_stop() {
     [ -f "$TEST_ROOT/hold" ] || return 0
@@ -44,7 +51,7 @@ source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
 }
 
 case "${1:-}" in
-  legacy-drain-worker) legacy_drain_worker "$2"; exit ;;
+  legacy-drain-worker) legacy_drain_worker "$2" "$3"; exit ;;
   legacy-drain-pass) legacy_drain_pass; exit ;;
 esac
 
@@ -69,6 +76,12 @@ test -f "$CRF_CFGDIR/graceful-stop"
 ! controller_admission_open || exit 1
 ! with_fleet_lock wait cmd_scale 0 || exit 1
 test ! -e "$TEST_ROOT/ordinary-stop"
+(
+  # shellcheck disable=SC2329
+  flock() { test "$*" = "--timeout 920 --conflict-exit-code 1 8" && touch "$TEST_ROOT/long-lock"; return 1; }
+  ! with_fleet_lock stop cmd_stop || exit 1
+  test -f "$TEST_ROOT/long-lock"
+)
 "$0" legacy-drain-pass && exit 1
 write_config other-org 23
 ! with_fleet_lock wait cmd_stop || exit 1
@@ -82,6 +95,21 @@ write_config example-org 23
 with_fleet_lock wait cmd_stop
 test ! -e "$CRF_CFGDIR/graceful-stop"
 test ! -e "$TEST_ROOT/ordinary-stop"
+
+# A failed worker launch never gets the queued-success status. The fence
+# survives and a later Stop can recover.
+(
+  # shellcheck disable=SC2329
+  nohup() { return 127; }
+  rc=0
+  with_fleet_lock wait cmd_fleet_ui stop || rc=$?
+  test "$rc" -eq 1
+)
+test -f "$CRF_CFGDIR/graceful-stop"
+touch "$TEST_ROOT/mixed"
+with_fleet_lock stop cmd_stop
+test -f "$TEST_ROOT/gitlab-removed"
+test ! -e "$CRF_CFGDIR/graceful-stop"
 
 # The web response returns while its worker owns the fleet lock. The worker
 # clears the marker before Restart brings capacity back.
