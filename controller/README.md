@@ -46,6 +46,15 @@ controller verifies this policy before moving each live runner. Use an
 organization-scoped GitHub App with write access to self-hosted runners.
 Both ephemeral and persistent organization runners can use this group.
 Repository-scoped runners must exit before the controller can remove them.
+The Stop request also fences creation and restart of any runner while the
+controller waits for the fleet lock. Start checks that the configured
+organization drain group currently has no repository access.
+
+Core passes its mounted cache folder as `CRF_BOUND_CACHE_ROOT`. If the saved
+runtime snapshot points elsewhere, restore the previous binding and Stop
+before changing the folder. A running Unraid 7 fleet must be stopped before
+cutover so the controller only adopts runners it owns.
+
 If the 15-minute drain runs out of time, it keeps the stop request and
 leaves unfinished runners in place. Retry Stop after resolving the reported
 failure.

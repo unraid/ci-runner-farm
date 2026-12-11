@@ -73,6 +73,7 @@ wait_count() { # verb at-least
 launch() {
   : >"$work/log"
   CRF_CFGDIR="$work/config" CRF_RUNDIR="$work/run" CRF_CONTROL_DIR="$work/control" \
+  CRF_BOUND_CACHE_ROOT="$work/cache" \
   CRF_CONTAINER_PARENT_LABEL="${PARENT_LABEL-net.unraid.plugin.workload.parent=ci-runner-farm/controller}" \
   CRF_CONTROLLER_ENGINE="$work/engine" CRF_CONTROLLER_HOOK_SOURCE="$work/hook.sh" \
   CRF_CONTROLLER_DOCKER="$work/docker" CRF_CONTROLLER_POLL_SECONDS=0.05 \
@@ -87,7 +88,7 @@ reset() {
     "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image" "$work/no-self" "$work/probe-image-env"
   mkdir -p "$work/config"
 }
-config() { printf '%s\n' "$@" >"$work/config/ci-runner-farm.cfg"; }
+config() { printf '%s\n' "CACHE_ROOT=\"$work/cache\"" "$@" >"$work/config/ci-runner-farm.cfg"; }
 
 # 1.
 reset
@@ -194,6 +195,18 @@ wait_for "$work/drain-env" "$(printf '%s\n' "$work/config" "$work/run/drain-gith
 [ "$(count start)" = 0 ] || fail "started while a stop was requested"
 terminate
 
+# Core can replace the controller after a cache rebind while the RAM snapshot
+# still names the previous folder. Neither Start nor Stop may use that path.
+reset
+config 'CI_PROVIDER="github"' "CACHE_ROOT=\"$work/previous-cache\""
+launch
+wait_for "$work/control/state" 'failed:restore the Core cache binding before changing a running farm'
+printf 'stop %s\n' "$request_id" >"$work/control/request"
+wait_for "$work/control/stop-result" "$request_id failed"
+[ "$(count start)" = 0 ] || fail "started with stale cache binding"
+[ "$(count stop-drained)" = 0 ] || fail "drained with stale cache binding"
+terminate
+
 # 3.
 reset
 config 'CI_PROVIDER="github"'
@@ -259,6 +272,7 @@ SLOW
 chmod +x "$work/engine-slow"
 : >"$work/log"
 CRF_CFGDIR="$work/config" CRF_RUNDIR="$work/run" CRF_CONTROL_DIR="$work/control" \
+CRF_BOUND_CACHE_ROOT="$work/cache" \
 CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller \
 CRF_CONTROLLER_ENGINE="$work/engine-slow" CRF_CONTROLLER_HOOK_SOURCE="$work/hook.sh" \
 CRF_CONTROLLER_DOCKER="$work/docker" CRF_CONTROLLER_POLL_SECONDS=0.05 \

@@ -75,7 +75,7 @@ CPU_PINNING="false"                   # true => GitHub runners with a whole-numb
                                       # size, so tools see the right CPU count; the --cpus cap and accounting stay.
 CPU_PINNING_WHOLE_CORES="false"       # true => with CPU_PINNING, a cpuset is every SMT thread of N whole cores, not N threads
 RUNNER_MEMORY="16g"                   # per-runner memory cap (kept: memory isn't time-shared like CPU)
-CACHE_ROOT="/mnt/cache/github-runner" # must be a dedicated SUBDIR under a pool/disk, never a bare mount root (see crf_safe_cache_root)
+CACHE_ROOT="${CRF_BOUND_CACHE_ROOT:-/mnt/cache/github-runner}" # must be a dedicated pool folder (see crf_safe_cache_root)
 WORK_TMPFS_SIZE="8g"                  # empty => bind workdir to pool instead of RAM
 USER_SHARE_MOUNTS=""                  # optional user-share bind mounts exposed to jobs: host-path:container-path:ro|rw
 IMAGE_SOURCE="builtin"                # builtin = run the locally-built image; remote = pull IMAGE from a registry
@@ -367,6 +367,11 @@ crf_storage_start_admit() {
 # A removed allocator's saved state is not proof of unused host capacity.
 # Migration belongs to deployment; runner starts never delete or reinterpret it.
 runner_starts_allowed() {
+  if [ -n "${CRF_CONTROL_DIR:-}" ] && { [ -e "$CRF_CONTROL_DIR/request" ] || [ -L "$CRF_CONTROL_DIR/request" ]; }; then
+    err "A controller Stop request is active; new runner starts are paused."
+    return 1
+  fi
+  controller_cache_binding_matches || return 1
   crf_storage_start_settings_valid || return 1
   crf_podman_pool_settings_valid || return 1
   if pnpm_recovery_pending; then
@@ -384,6 +389,37 @@ runner_starts_allowed() {
     err "Shared queued and elastic allocation modes were removed; update the saved runner settings."
     return 1
   }
+}
+
+controller_cache_binding_matches() {
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CACHE_ROOT" != "$CRF_BOUND_CACHE_ROOT" ]; then
+    err "Restore the Core cache binding before starting or draining this farm."
+    return 1
+  fi
+}
+
+controller_verify_runner_storage() {
+  [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] || return 0
+  local names="$1" slot snapshot id info parent source
+  local format='{{index .Config.Labels "net.unraid.plugin.workload.parent"}}{{range .Mounts}}{{if eq .Type "bind"}}{{if or (eq .Destination "/_work") (eq .Destination "/var/lib/docker") (eq .Destination "/var/lib/containers/storage") (eq .Destination "/home/runner/.local/share/containers/storage")}}{{printf "\n%s" .Source}}{{end}}{{end}}{{end}}'
+  for slot in $names; do
+    snapshot="$(managed_runner_snapshot "$slot")" || return 1
+    id="${snapshot%%|*}"
+    info="$(timeout 10 docker inspect -f "$format" "$id")" || return 1
+    parent="${info%%$'\n'*}"
+    if [ "net.unraid.plugin.workload.parent=$parent" != "${CRF_CONTAINER_PARENT_LABEL:-}" ]; then
+      err "Runner $slot belongs to an earlier installation. Stop the legacy farm before starting on Unraid 8."
+      return 1
+    fi
+    if [[ "$info" = *$'\n'* ]]; then
+      while IFS= read -r source; do
+        case "$source" in
+          "$CACHE_ROOT/docker/$slot"|"$CACHE_ROOT/work/$slot"|"$CACHE_ROOT/work/$slot/"*) ;;
+          *) err "Runner $slot uses a different cache folder. Restore the Core cache binding."; return 1 ;;
+        esac
+      done <<< "${info#*$'\n'}"
+    fi
+  done
 }
 
 start_owned_container() {
@@ -3471,6 +3507,9 @@ cmd_start() {
   validate_runner_mode || { err "$POOL_CONFIG_ERROR"; return 1; }
   local start_failed=0
   pool_tokens_ready || { err "one or more required $(provider_token_name) credentials are missing or invalid"; return 1; }
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    github_validate_drain_route || return 1
+  fi
   if [ "$CI_PROVIDER" = gitlab ] && ! pool_mode_enabled; then gitlab_validate_settings || return 1; fi
   rm -f "$SECURITY_CACHE"                       # force a fresh public-repo check on an explicit Start
   local secp; secp="$(public_repo_problem)"
@@ -3484,6 +3523,7 @@ cmd_start() {
   local existing_managed
   existing_managed="$(managed_names)" \
     || { err "could not enumerate the existing managed fleet"; return 1; }
+  controller_verify_runner_storage "$existing_managed" || return 1
   if [ "$NETWORK_ISOLATION" = strict ] && [ -n "$existing_managed" ]; then
     provision_base || return 1
     firewall_prepare_replacement || return 1
@@ -3674,6 +3714,7 @@ cleanup_orphan_github_validations() {
 # container is removed here, not the cached layers.
 cmd_stop() {
   local mode="${1:-legacy}"
+  controller_cache_binding_matches || return 1
   # Cancel every process that can create fleet resources before examining the
   # current Docker state. In particular, a sleeping boot worker must not wake
   # after Stop/uninstall and recreate the farm from retained credentials.
@@ -3690,6 +3731,7 @@ cmd_stop() {
   names="$(managed_names)" \
     || { err "could not enumerate managed runners before stop"; return 1; }
   if [ "$mode" = drained ]; then
+    controller_verify_runner_storage "$names" || return 1
     github_drain_recover || { err "could not recover interrupted runner cleanup"; return 1; }
     # No global cleanup until every runner has left routing and stopped.
     while IFS= read -r c; do

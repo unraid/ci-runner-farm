@@ -44,6 +44,8 @@ STOP_POLL_SECONDS="${CRF_CONTROLLER_STOP_POLL_SECONDS:-15}"
 : "${CRF_CFGDIR:?CRF_CFGDIR must name the staged configuration directory}"
 : "${CRF_RUNDIR:?CRF_RUNDIR must name the runtime directory}"
 : "${CRF_CONTROL_DIR:?CRF_CONTROL_DIR must name the plugin control directory}"
+: "${CRF_BOUND_CACHE_ROOT:?CRF_BOUND_CACHE_ROOT must name the cache folder mounted by Core}"
+[[ "$CRF_BOUND_CACHE_ROOT" = /* ]] || { echo "invalid Core cache folder" >&2; exit 64; }
 case "${CRF_CONTAINER_PARENT_LABEL:-}" in
   net.unraid.plugin.workload.parent=?*/?*) ;;
   *) echo "CRF_CONTAINER_PARENT_LABEL must be net.unraid.plugin.workload.parent=<plugin-id>/<workload-id>" >&2; exit 64 ;;
@@ -204,7 +206,9 @@ complete_stop() {
   state "stopping"
   # A new request can change the App or its installation. Keep the drain
   # cache separate from the live process and clear it before every retry.
-  if clear_drain_token; then
+  if [ -r "$CFG" ] && [ "$(cfg_value CACHE_ROOT)" != "$CRF_BOUND_CACHE_ROOT" ]; then
+    printf '%s\n' 'Restore the Core cache binding before draining this farm.' >&2
+  elif clear_drain_token; then
     while [ "$(request)" = "$intent" ]; do
       remaining=$((deadline - SECONDS))
       [ "$remaining" -gt 0 ] || break
@@ -346,7 +350,9 @@ state_if_changed() {
 retry_polls="$RETRY_MIN_POLLS"
 while :; do
   problem="$(unsupported)"
-  if [ -n "$problem" ]; then
+  if [ "$(cfg_value CACHE_ROOT)" != "$CRF_BOUND_CACHE_ROOT" ]; then
+    state "failed:restore the Core cache binding before changing a running farm"
+  elif [ -n "$problem" ]; then
     state "failed:not supported in the Unraid 8 controller yet: $problem"
   else
     state "starting"

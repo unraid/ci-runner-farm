@@ -849,6 +849,15 @@ github_drain_group_access_closed() {
   '
 }
 
+github_validate_drain_route() {
+  if [ "$GH_SCOPE" != org ] || [[ ! "${RUNNER_DRAIN_GROUP_ID:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+    err "Unraid 8 requires organization runners and a RUNNER_DRAIN_GROUP_ID."
+    return 1
+  fi
+  github_drain_group_access_closed "/orgs/$GH_OWNER/actions/runner-groups/$RUNNER_DRAIN_GROUP_ID" \
+    || { err "GitHub drain group must be a private organization group with no repository access"; return 1; }
+}
+
 # Return 0 for a verified member, 1 for a verified non-member, 2 for unknown.
 github_drain_group_member() {
   local group="$1" runner_id="$2" name="$3" page response result count found

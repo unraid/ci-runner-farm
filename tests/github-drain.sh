@@ -51,7 +51,13 @@ if [ "$1" = inspect ] && [ "$4" = "$TEST_CONTROLLER" ]; then
 fi
 test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
 case "$3" in
-  *workload.parent*) printf '%s\n' "ci-runner-farm/controller" ;;
+  *workload.parent*)
+    printf '%s\n' "ci-runner-farm/controller"
+    if [[ "$3" = *Mounts* ]]; then
+      root="$TEST_ROOT"
+      if [ -e "$TEST_ROOT/moved-cache" ]; then root="$root/previous-cache"; fi
+      printf '%s/docker/%s\n' "$root" "$TEST_SLOT"
+    fi ;;
   *runner-name*) printf '%s\n' "$TEST_RUNNER" ;;
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
   *".State.Status"*)
@@ -122,6 +128,39 @@ gh_api() {
     *) return 1 ;;
   esac
 }
+
+# A controller request fences local admission before the drain gets the lock.
+export CRF_CONTROL_DIR="$work/control"
+mkdir "$CRF_CONTROL_DIR"
+runner_starts_allowed
+printf 'stop %032d\n' 1 >"$CRF_CONTROL_DIR/request"
+if runner_starts_allowed; then
+  echo 'admitted a runner after the controller stop request' >&2
+  exit 1
+fi
+rm "$CRF_CONTROL_DIR/request"
+runner_starts_allowed
+unset CRF_CONTROL_DIR
+
+# A route that can still receive repository jobs cannot qualify before Start.
+github_validate_drain_route
+touch "$work/public"
+if github_validate_drain_route; then
+  echo 'accepted a drain group with repository access' >&2
+  exit 1
+fi
+rm "$work/public"
+
+# Existing runners may only be adopted through the same Core cache binding.
+export CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work"
+controller_verify_runner_storage "$TEST_SLOT"
+touch "$work/moved-cache"
+if controller_verify_runner_storage "$TEST_SLOT"; then
+  echo 'reused a runner from an earlier cache binding' >&2
+  exit 1
+fi
+rm "$work/moved-cache"
+unset CRF_BOUND_CACHE_ROOT
 
 expect() {
   local actual=0
