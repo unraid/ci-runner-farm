@@ -24,6 +24,17 @@ if [ "$1" = top ]; then
   if [ -e "$TEST_ROOT/worker" ]; then printf '12 Runner.Worker\n'; fi
   exit 0
 fi
+if [ "$1" = rm ]; then
+  test "$2" = "$TEST_CONTAINER"
+  test -e "$TEST_ROOT/absent"
+  echo remove >>"$TEST_ROOT/docker.log"
+  touch "$TEST_ROOT/removed"
+  exit 0
+fi
+if [ "$1" = ps ]; then
+  if [ ! -e "$TEST_ROOT/removed" ]; then printf '%s|%s\n' "$TEST_CONTAINER" "$TEST_SLOT"; fi
+  exit 0
+fi
 test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
 case "$3" in
   *workload.parent*) printf '%s\n' "ci-runner-farm/controller" ;;
@@ -31,13 +42,13 @@ case "$3" in
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
   *".State.Status"*)
     if [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
+    elif [ -e "$TEST_ROOT/created" ]; then echo 'created|false|false|false|0'
     else echo 'running|true|false|false|11'; fi ;;
   *) exit 1 ;;
 esac
 DOCKER
 chmod +x "$work/bin/docker"
 
-host() { printf 'example\n'; }
 managed_runner_snapshot() {
   [ "$1" = "$TEST_SLOT" ] || return 1
   printf '%s|github|runner|1|abc\n' "$TEST_CONTAINER"
@@ -47,10 +58,11 @@ provider_stop_owned_runner() {
   echo stop >>"$work/docker.log"
   touch "$work/exited"
 }
-remove_runner() {
-  [ "$*" = "$TEST_SLOT true $TEST_CONTAINER github" ] || return 1
-  [ -e "$work/exited" ] && [ -e "$work/absent" ] || return 1
-  echo remove >>"$work/docker.log"
+crf_safe_cache_root() { realpath "$work"; }
+github_purge_runner_storage() {
+  [ "$1" = "$TEST_SLOT" ] && [ -e "$work/removed" ] || return 1
+  [ ! -e "$work/purge-fails" ] || return 1
+  echo purge >>"$work/docker.log"
 }
 
 gh_api() {
@@ -61,9 +73,11 @@ gh_api() {
       [ ! -e "$work/unknown" ] || return 1
       if [ -e "$work/absent" ]; then
         printf '{"total_count":0,"runners":[]}\n'
+      elif [ -e "$work/malformed" ]; then
+        printf '{"total_count":1,"runners":[{}]}\n'
       else
-        printf '{"total_count":1,"runners":[{"id":45,"name":"%s","status":"online","busy":%s}]}\n' \
-          "$TEST_RUNNER" "$(cat "$work/busy")"
+        printf '{"total_count":1,"runners":[{"id":%s,"name":"%s","status":"online","busy":%s}]}\n' \
+          "$(cat "$work/runner-id")" "$TEST_RUNNER" "$(cat "$work/busy")"
       fi ;;
     "GET /orgs/example-org/actions/runner-groups/23")
       echo '{"id":23,"default":false,"inherited":false,"visibility":"selected","allows_public_repositories":false}' ;;
@@ -92,6 +106,7 @@ expect() {
 # Move this exact persistent registration once. Allow the job to finish,
 # including when the local worker still exists after GitHub reports idle.
 echo true >"$work/busy"
+echo 45 >"$work/runner-id"
 expect 75
 test -e "$work/moved"
 expect 75
@@ -104,20 +119,48 @@ touch "$work/delete-fails"
 expect 1
 test "$(cat "$work/docker.log")" = stop
 rm "$work/delete-fails"
-expect 0
+echo 99 >"$work/runner-id"
+expect 1
+test "$(cat "$work/docker.log")" = stop
+echo 45 >"$work/runner-id"
+touch "$work/purge-fails"
+expect 1
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
+test -f "$work/.controller/drain/$TEST_CONTAINER"
+rm "$work/purge-fails"
+github_drain_recover
+test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
+test ! -e "$work/.controller/drain/$TEST_CONTAINER"
 test "$(grep -c '^PUT ' "$work/api.log")" = 1
 
+# The same immutable owner can outlive the controller that created it.
+rm "$work/docker.log" "$work/removed"
+host() { printf 'replacement-controller\n'; }
+[ "$(host)" != example ]
+expect 0
+test "$(cat "$work/docker.log")" = "$(printf 'remove\npurge')"
+
 # An ephemeral runner that exited and deregistered by itself needs no group.
-rm "$work/docker.log" "$work/api.log" "$work/moved"
+rm "$work/docker.log" "$work/api.log" "$work/moved" "$work/removed"
 RUNNER_DRAIN_GROUP_ID=""
 expect 0
-test "$(cat "$work/docker.log")" = remove
+test "$(cat "$work/docker.log")" = "$(printf 'remove\npurge')"
 test "$(grep -c 'runner-groups\|^DELETE' "$work/api.log" || true)" = 0
+
+# An owned container which never started and has no remote registration can
+# be removed. A malformed remote list cannot authorize that removal.
+rm "$work/docker.log" "$work/exited" "$work/removed" "$work/absent"
+touch "$work/created" "$work/malformed"
+expect 1
+test ! -e "$work/docker.log"
+rm "$work/malformed"
+touch "$work/absent"
+expect 0
+test "$(cat "$work/docker.log")" = "$(printf 'remove\npurge')"
 
 # A live repository runner without group routing, an uncertain lookup and a
 # group with repository access all retain the runner.
-rm "$work/docker.log" "$work/exited" "$work/absent"
+rm "$work/docker.log" "$work/created" "$work/removed" "$work/absent"
 export TEST_SCOPE=repo
 GH_SCOPE=repo
 expect 75

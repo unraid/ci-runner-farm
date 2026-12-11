@@ -3690,6 +3690,7 @@ cmd_stop() {
   names="$(managed_names)" \
     || { err "could not enumerate managed runners before stop"; return 1; }
   if [ "$mode" = drained ]; then
+    github_drain_recover || { err "could not recover interrupted runner cleanup"; return 1; }
     # No global cleanup until every runner has left routing and stopped.
     while IFS= read -r c; do
       [ -n "$c" ] || continue

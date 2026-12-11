@@ -146,7 +146,12 @@ engine() {
   ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
   HEARTBEAT_PID=$!
   if [ "$1" = stop-drained ]; then
-    timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+    local drain_config="${CRF_CONTROL_DIR%/*}/drain-config"
+    if [ -f "$drain_config/ci-runner-farm.cfg" ]; then
+      CRF_CFGDIR="$drain_config" timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+    else
+      timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+    fi
   else
     "$ENGINE" "$@" &
   fi
