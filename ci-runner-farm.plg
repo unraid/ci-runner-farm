@@ -2,13 +2,13 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name          "ci-runner-farm">
 <!ENTITY author        "Lime Technology">
-<!ENTITY version       "2026.11.25.2229.208-3.11.1">
-<!ENTITY pluginVersion "3.11.1">
-<!ENTITY releaseTag    "v3.11.1">
+<!ENTITY version       "2026.12.11.2158.216-3.12.0">
+<!ENTITY pluginVersion "3.12.0">
+<!ENTITY releaseTag    "v3.12.0">
 <!ENTITY pluginURL     "https://github.com/unraid/ci-runner-farm/releases/latest/download/ci-runner-farm.plg">
-<!ENTITY packageName   "ci-runner-farm-2026.11.25.2229.208-3.11.1.tgz">
-<!ENTITY packageURL    "https://github.com/unraid/ci-runner-farm/releases/download/v3.11.1/ci-runner-farm-2026.11.25.2229.208-3.11.1.tgz">
-<!ENTITY packageMD5    "ac8ae068e7ba836543dd1d3a6cd538fe">
+<!ENTITY packageName   "ci-runner-farm-2026.12.11.2158.216-3.12.0.tgz">
+<!ENTITY packageURL    "https://github.com/unraid/ci-runner-farm/releases/download/v3.12.0/ci-runner-farm-2026.12.11.2158.216-3.12.0.tgz">
+<!ENTITY packageMD5    "34823100f1883f2fa9d3fc746d3e4037">
 <!ENTITY plgdir        "/usr/local/emhttp/plugins/&name;">
 <!ENTITY cfgdir        "/boot/config/plugins/&name;">
 ]>
@@ -22,8 +22,15 @@
 
 <CHANGES>
 ### &version;
+### Features
+* **controller:** check host-provided Docker capacity ([#284](https://github.com/unraid/ci-runner-farm/issues/284)) ([9837bb6](https://github.com/unraid/ci-runner-farm/commit/9837bb6279f5430022a10c2fbf9b7699b29f88a7))
+* **controller:** run the engine as an Unraid 8 Core plugin controller ([#275](https://github.com/unraid/ci-runner-farm/issues/275)) ([dd4dd1c](https://github.com/unraid/ci-runner-farm/commit/dd4dd1ca7393096fa6dbc91d99736b774e15c708))
+* **controller:** see /dev/kvm and runner CPU time through Docker ([#277](https://github.com/unraid/ci-runner-farm/issues/277)) ([a67d91a](https://github.com/unraid/ci-runner-farm/commit/a67d91af52959491360ab0133a938e527b13c36e))
+* **legacy:** add opt-in graceful stop ([#283](https://github.com/unraid/ci-runner-farm/issues/283)) ([b431388](https://github.com/unraid/ci-runner-farm/commit/b431388267c423cc493e3c9dc30213bbecce85b8))
 ### Bug Fixes
-* **storage:** delete purged slot stores in the background ([#271](https://github.com/unraid/ci-runner-farm/issues/271)) ([d6032e0](https://github.com/unraid/ci-runner-farm/commit/d6032e0ea255526cff0e4eff115b7b309b84de31))
+* **controller:** address review follow-ups on the Docker host view ([#278](https://github.com/unraid/ci-runner-farm/issues/278)) ([0193cc7](https://github.com/unraid/ci-runner-farm/commit/0193cc729948a407fef0eeb9e7d3c0b9d587b7a2))
+* **controller:** drain active GitHub jobs before stopping runners ([#281](https://github.com/unraid/ci-runner-farm/issues/281)) ([972009b](https://github.com/unraid/ci-runner-farm/commit/972009ba64fe6046196b7609e4f7415a9aed3674))
+* **controller:** fence runner admission and verify cache ownership ([#282](https://github.com/unraid/ci-runner-farm/issues/282)) ([fd98a55](https://github.com/unraid/ci-runner-farm/commit/fd98a55f4cca0faf082b5c3aee7ad601019f7cc3))
 </CHANGES>
 
 <!-- plugin package: Unraid downloads it to flash and verifies the MD5 -->
@@ -40,11 +47,11 @@ PLGDIR="/usr/local/emhttp/plugins/ci-runner-farm"
 CFGDIR="/boot/config/plugins/ci-runner-farm"
 mkdir -p "$CFGDIR" "$PLGDIR"
 # Sweep any older package versions off flash, keeping this build's package.
-find "$CFGDIR" -maxdepth 1 -name 'ci-runner-farm-*.tgz' ! -name 'ci-runner-farm-2026.11.25.2229.208-3.11.1.tgz' -delete 2>/dev/null || true
+find "$CFGDIR" -maxdepth 1 -name 'ci-runner-farm-*.tgz' ! -name 'ci-runner-farm-2026.12.11.2158.216-3.12.0.tgz' -delete 2>/dev/null || true
 # Extract ONLY into the plugin dir; --no-same-owner forces root ownership;
 # --no-overwrite-dir leaves existing dir metadata alone. System dirs untouched.
 # The .tgz is kept on flash so the on-boot reinstall works without a download.
-tar -xzf "$CFGDIR/ci-runner-farm-2026.11.25.2229.208-3.11.1.tgz" --no-same-owner --no-overwrite-dir -C "$PLGDIR"
+tar -xzf "$CFGDIR/ci-runner-farm-2026.12.11.2158.216-3.12.0.tgz" --no-same-owner --no-overwrite-dir -C "$PLGDIR"
 # Remove obsolete allocation runtime only; keep saved configuration and ledgers.
 rm -f -- "$PLGDIR/bin/ci-runner-capacity" "$PLGDIR/include/shared-capacity.sh" "$PLGDIR/include/build-demand.php"
 chown -R root:root "$PLGDIR"
@@ -110,7 +117,7 @@ fi
 ( nohup "$PLGDIR/include/runner-farm.sh" boot-autostart >>"$CFGDIR/boot.log" 2>&1 & ) || true
 echo ""
 echo "+=============================================================+"
-echo "| ci-runner-farm 2026.11.25.2229.208-3.11.1 installed.                         "
+echo "| ci-runner-farm 2026.12.11.2158.216-3.12.0 installed.                         "
 echo "| Settings > Utilities > CI Runner Farm                        "
 echo "| Select GitHub or GitLab, save its token, then Start.         "
 echo "+=============================================================+"
