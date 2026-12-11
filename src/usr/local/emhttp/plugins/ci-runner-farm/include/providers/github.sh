@@ -851,7 +851,7 @@ github_drain_group_access_closed() {
 
 github_validate_drain_route() {
   if [ "$GH_SCOPE" != org ] || [[ ! "${RUNNER_DRAIN_GROUP_ID:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
-    err "Unraid 8 requires organization runners and a RUNNER_DRAIN_GROUP_ID."
+    err "Graceful drain requires organization runners and a RUNNER_DRAIN_GROUP_ID."
     return 1
   fi
   github_drain_group_access_closed "/orgs/$GH_OWNER/actions/runner-groups/$RUNNER_DRAIN_GROUP_ID" \
@@ -1597,7 +1597,7 @@ github_build_args() {
     github_validate_docker_store_budget || return 1
     if [ "$EPHEMERAL" = false ] || [ "${DOCKER_STORE_BUDGET_GIB:-0}" -gt 0 ]; then
       # Docker resolves bind sources on the host. When the engine runs inside a
-      # container (the Unraid 8 controller), its own files are not host paths, so
+      # container (the farm controller), its own files are not host paths, so
       # the controller stages the hook on a host-visible path and names it here.
       local cleanup_script="${CRF_JOB_CLEANUP_SCRIPT:-$PROVIDER_DIR/../runner-job-cleanup.sh}" cleanup_destination=/opt/ci-runner-farm/job-completed.sh
       [ -r "$cleanup_script" ] && [ -x "$cleanup_script" ] \

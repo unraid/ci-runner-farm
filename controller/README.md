@@ -1,10 +1,8 @@
-# Unraid 8 controller
+# CI Runner Farm controller
 
-On Unraid 8 the farm runs as the `ci-runner-farm` Core plugin
-(unraid/core-plugins). The plugin declares this image as a container workload
-with Core's `docker_session_broker` runtime-ownership grant. The container
-runs the same engine as the Unraid 7 package (`runner-farm.sh`) and creates
-the runner containers itself, through the Docker socket Core gives it.
+The containerized controller and the host package share the same engine
+(`runner-farm.sh`). The controller creates runner containers through the
+Docker socket provided by its host workload.
 
 ## Contract with the plugin
 
@@ -87,7 +85,7 @@ leaves them unset, so it keeps the defaults.
 
 Core's broker grant gives the controller the Docker socket, the host network
 and the host PID namespace, but no `/dev/kvm` and a private cgroup namespace
-(Linear U8-2942). With `CRF_HOST_VIEW=docker`:
+With `CRF_HOST_VIEW=docker`:
 
 - **KVM.** For runners with the `kvm` label, the engine runs a short-lived
   probe container, `docker run --rm --pull=never --network=none --device
@@ -152,12 +150,10 @@ engine. The `Controller image` workflow publishes
 
 ## Not supported in the controller yet
 
-The controller refuses these by name (`failed:not supported in the Unraid 8
-controller yet: ...`) instead of failing later.
+The controller reports these settings as unsupported by name.
 
-The product decision for Linear U8-2942 is that Core's broker grant gets no
-new host access; the controller does what it can through the Docker socket.
-These two stay refused until Core offers an API for them:
+The controller uses the Docker socket for host operations. These settings
+require additional host APIs:
 
 - `STORAGE_START_GUARD` measures the host Docker data root, which the
   controller cannot see. It needs daemon-owned Docker storage facts from Core.

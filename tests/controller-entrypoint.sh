@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercises the Unraid 8 controller (controller/entrypoint.sh) with a fake
+# Exercises the containerized controller (controller/entrypoint.sh) with a fake
 # engine and a fake docker, and the image's docker wrapper:
 # 1. waits for a staged configuration, starts, writes a heartbeat; a "stop"
 #    request stops through the engine; clearing it starts again; SIGTERM
@@ -239,7 +239,7 @@ reset
 config 'CI_PROVIDER="gitlab"' ' SHARE_DOCKER_SOCK="true"' "STORAGE_START_GUARD='true'" ' NETWORK_ISOLATION=strict' \
   ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
-wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
+wait_for "$work/control/state" "failed:unsupported controller settings: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
 [ "$(count start)" = 0 ] || fail "started an unsupported configuration"
 terminate
 # Each one alone is refused too.
@@ -248,7 +248,7 @@ for refused in 'CI_PROVIDER="gitlab"|CI_PROVIDER=gitlab' 'SHARE_DOCKER_SOCK="tru
   reset
   config 'CI_PROVIDER="github"' "${refused%%|*}"
   launch
-  wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: ${refused#*|}"
+  wait_for "$work/control/state" "failed:unsupported controller settings: ${refused#*|}"
   [ "$(count start)" = 0 ] || fail "started with ${refused%%|*}"
   terminate
 done

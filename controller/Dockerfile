@@ -1,4 +1,4 @@
-# Unraid 8 controller image for the ci-runner-farm Core plugin.
+# Container image for the CI Runner Farm controller.
 #
 # The Core plugin declares this image as a container workload with the
 # docker_session_broker runtime-ownership grant. The controller runs the same

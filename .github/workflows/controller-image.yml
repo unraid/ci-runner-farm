@@ -1,6 +1,6 @@
 name: Controller image
 
-# Builds the Unraid 8 controller image that the ci-runner-farm Core plugin runs
+# Builds the containerized CI Runner Farm controller
 # (controller/Dockerfile). Pull requests build it and run the entrypoint test.
 # Pushes to main publish ghcr.io/unraid/ci-runner-farm-controller:<commit> and
 # write the pushed digest to the job summary; the Core plugin pins that digest.

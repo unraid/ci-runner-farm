@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Controller for the ci-runner-farm Core plugin on Unraid 8.
+# Containerized controller for CI Runner Farm.
 #
 # The plugin stages the farm configuration and credentials in CRF_CFGDIR and
 # talks to this process through files in CRF_CONTROL_DIR. Both live under
@@ -54,7 +54,7 @@ export CRF_CFGDIR CRF_RUNDIR CRF_CONTAINER_PARENT_LABEL
 # Core's broker grant has no NET_ADMIN, so the engine must not touch iptables.
 export CRF_FIREWALL=unmanaged
 # Nor /dev/kvm or the host cgroup tree: the engine learns about /dev/kvm from a
-# probe container and runner CPU time from Docker's stats API (U8-2942).
+# probe container and runner CPU time from Docker's stats API.
 export CRF_HOST_VIEW=docker
 CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
 DRAIN_TOKEN_FILE="$CRF_RUNDIR/drain-github-token"
@@ -108,8 +108,7 @@ cfg_value() {
 # Engine settings this controller cannot honour yet. Refuse them by name
 # instead of failing later with an engine error that points elsewhere.
 # CPU_PINNING and the kvm label work through the Docker socket
-# (CRF_HOST_VIEW=docker). The rest stay refused until Core offers an API for
-# them (Linear U8-2942): STORAGE_START_GUARD measures the host Docker data root
+# (CRF_HOST_VIEW=docker). STORAGE_START_GUARD measures the host Docker data root
 # (needs daemon-owned Docker storage facts), and NETWORK_ISOLATION=strict
 # writes host firewall rules (needs a Core firewall operation).
 # SHARE_DOCKER_SOCK and CI_PROVIDER=gitlab would create containers on the host
@@ -353,7 +352,7 @@ while :; do
   if [ "$(cfg_value CACHE_ROOT)" != "$CRF_BOUND_CACHE_ROOT" ]; then
     state "failed:restore the Core cache binding before changing a running farm"
   elif [ -n "$problem" ]; then
-    state "failed:not supported in the Unraid 8 controller yet: $problem"
+    state "failed:unsupported controller settings: $problem"
   else
     state "starting"
     # The engine keeps its recommendation history in CFGDIR, which is RAM

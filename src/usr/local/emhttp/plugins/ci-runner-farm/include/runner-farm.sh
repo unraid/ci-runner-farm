@@ -506,10 +506,10 @@ log()  { echo "[ci-runner-farm] $*"; }
 err()  { echo "[ci-runner-farm] ERROR: $*" >&2; }
 host() { hostname -s; }
 
-# CRF_HOST_VIEW selects how the engine learns host facts (Linear U8-2942):
+# CRF_HOST_VIEW selects how the engine learns host facts:
 #   host    (default) reads them directly: /dev/kvm, and runner CPU time from
 #           the host cgroup tree. The Unraid 7 package runs this way.
-#   docker  learns them only through the Docker socket. The Unraid 8 controller
+#   docker  learns them only through the Docker socket. The containerized controller
 #           (controller/entrypoint.sh) sets it: Core's broker grant gives that
 #           container no /dev/kvm and a private cgroup namespace. /dev/kvm is
 #           probed in a short-lived container (github_kvm_gid), and runner CPU
@@ -2666,7 +2666,7 @@ write_dind_config() {
 # number first so deletes don't renumber out from under us. Covers the scoped
 # FORWARD hooks, DOCKER-USER policy, and INPUT rules for the host's own IPs.
 # Idempotent.
-# The Unraid 8 controller (CRF_FIREWALL=unmanaged) has no permission to change
+# The containerized controller (CRF_FIREWALL=unmanaged) has no permission to change
 # host firewall rules. It never installs any, so there is nothing to clear, and
 # strict isolation is refused instead of silently running unrestricted.
 firewall_unmanaged() { [ "${CRF_FIREWALL:-managed}" = unmanaged ]; }
