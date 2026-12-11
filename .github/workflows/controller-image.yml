@@ -18,6 +18,8 @@ on:
       - go.sum
       - tests/controller-entrypoint.sh
       - tests/github-drain.sh
+      - tests/storage-start-pressure.sh
+      - tests/firewall-unmanaged.sh
       - .github/workflows/controller-image.yml
   push:
     branches:
@@ -48,10 +50,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test the controller entrypoint
+      - name: Test controller admission and lifecycle
         run: |
           bash tests/controller-entrypoint.sh
           bash tests/github-drain.sh
+          bash tests/storage-start-pressure.sh
+          bash tests/firewall-unmanaged.sh
 
       - name: Build
         run: |

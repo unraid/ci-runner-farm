@@ -30,4 +30,20 @@ if firewall_apply 2>"$tmp/err"; then fail "strict apply succeeded"; fi
 grep -q "strict isolation needs host firewall access" "$tmp/err" || fail "strict apply message: $(cat "$tmp/err")"
 if firewall_prepare_replacement 2>/dev/null; then fail "strict replacement succeeded"; fi
 [ ! -e "$tmp/iptables.log" ] || fail "iptables was called in strict mode"
+
+driver=bridge; owner=1
+docker() {
+  [ "$1" = network ] && [ "$2" = inspect ] || fail "unexpected Docker action $*"
+  case "$3" in
+    -f) printf '%s\n' "$owner" ;;
+    --format) printf '%s\n' "$driver" ;;
+  esac
+}
+NETWORK_ISOLATION=isolate
+ensure_network || fail "owned bridge refused"
+driver=host
+if ensure_network 2>"$tmp/network-error"; then fail "owned host network admitted"; fi
+grep -q "requires an owned Docker bridge" "$tmp/network-error"
+driver=bridge; owner=""
+if ensure_network 2>"$tmp/network-error"; then fail "unowned bridge admitted"; fi
 echo "firewall-unmanaged: ok"

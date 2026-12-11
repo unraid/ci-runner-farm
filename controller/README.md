@@ -152,13 +152,17 @@ engine. The `Controller image` workflow publishes
 
 The controller reports these settings as unsupported by name.
 
-The controller uses the Docker socket for host operations. These settings
-require additional host APIs:
+The controller uses an owned Docker bridge when `NETWORK_ISOLATION=isolate`.
+Use this mode for trusted jobs. A bridge does not filter traffic to the
+host or LAN. `NETWORK_ISOLATION=strict` requires host firewall access and
+is refused by the controller, which runs with `CRF_FIREWALL=unmanaged`.
 
-- `STORAGE_START_GUARD` measures the host Docker data root, which the
-  controller cannot see. It needs daemon-owned Docker storage facts from Core.
-- `NETWORK_ISOLATION=strict` writes iptables rules (the engine runs with
-  `CRF_FIREWALL=unmanaged`). It needs a Core firewall operation.
+`STORAGE_START_GUARD=true` requires the host to publish Docker capacity at
+`control/docker-capacity` as a single line, `v1 <epoch-seconds> <available-bytes>
+<available-inodes>`, where `unlimited` is allowed for inodes. The controller
+refuses new runner starts if the sample is missing, invalid, more than 20
+seconds old, or below the configured floor. It also checks the actual cache,
+workspace and runner backing filesystems before admission.
 
 These would create containers on the host daemon without Core's parent label:
 

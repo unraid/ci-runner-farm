@@ -300,6 +300,37 @@ crf_storage_start_settings_valid() {
 
 # A fresh observation is not a reservation for future job writes. The existing
 # fleet owner serializes these boundaries; pressure never stops existing jobs.
+crf_core_docker_storage_admit() {
+  local sample version observed bytes inodes extra now
+  local file="${CRF_DOCKER_CAPACITY_FILE:-}"
+  if [ -z "$file" ] || [ ! -f "$file" ] || [ -L "$file" ]; then
+    err "storage-start: Core Docker capacity is unavailable"
+    return 1
+  fi
+  sample="$(head --bytes=128 -- "$file")" || return 1
+  if [ "${#sample}" -ge 127 ] || [[ "$sample" = *$'\n'* ]]; then
+    err "storage-start: invalid Core Docker capacity"
+    return 1
+  fi
+  read -r version observed bytes inodes extra <<< "$sample"
+  if [ "$version" != v1 ] || [ -n "$extra" ] \
+    || [[ ! "$observed" =~ ^[1-9][0-9]{0,11}$ || ! "$bytes" =~ ^[0-9]{1,18}$ ]] \
+    || { [ "$inodes" != unlimited ] && [[ ! "$inodes" =~ ^[0-9]{1,18}$ ]]; }; then
+    err "storage-start: invalid Core Docker capacity"
+    return 1
+  fi
+  now="$(date +%s)" || return 1
+  if (( now < 10#$observed || now - 10#$observed > 20 )); then
+    err "storage-start: Core Docker capacity expired"
+    return 1
+  fi
+  if (( 10#$bytes < STORAGE_START_MIN_BYTES )) \
+    || { [ "$inodes" != unlimited ] && (( 10#$inodes < STORAGE_START_MIN_INODES )); }; then
+    err "storage-start: Docker capacity below configured floor; preserving existing capacity"
+    return 1
+  fi
+}
+
 crf_storage_start_admit() {
   crf_storage_start_settings_valid || return 1
   [ "${STORAGE_START_GUARD:-false}" = true ] || return 0
@@ -308,12 +339,15 @@ crf_storage_start_admit() {
   workspace="$(crf_safe_cache_root)" && [ -d "$workspace" ] \
     && [ "$(realpath -e -- "$workspace")" = "$workspace" ] \
     || { err "storage-start: workspace backing path is unknown"; return 1; }
-  docker_root="$(LC_ALL=C timeout --kill-after=1 5 docker info --format '{{.DockerRootDir}}' 2>/dev/null)" \
-    || { err "storage-start: Docker root is unavailable"; return 1; }
-  [[ "$docker_root" = /* && "$docker_root" != / && "$docker_root" != *$'\n'* && "$docker_root" != *$'\r'* ]] \
-    && [ -d "$docker_root" ] \
-    || { err "storage-start: Docker root is unknown"; return 1; }
-  targets=( "$docker_root" "$workspace" "$workspace/work" )
+  targets=( "$workspace" "$workspace/work" )
+  if [ "${CRF_HOST_VIEW:-native}" != docker ]; then
+    docker_root="$(LC_ALL=C timeout --kill-after=1 5 docker info --format '{{.DockerRootDir}}' 2>/dev/null)" \
+      || { err "storage-start: Docker root is unavailable"; return 1; }
+    [[ "$docker_root" = /* && "$docker_root" != / && "$docker_root" != *$'\n'* && "$docker_root" != *$'\r'* ]] \
+      && [ -d "$docker_root" ] \
+      || { err "storage-start: Docker root is unknown"; return 1; }
+    targets=( "$docker_root" "${targets[@]}" )
+  fi
   [ "$DIND" != true ] || targets+=( "$workspace/docker" "$workspace/dind-logs" )
   if [ -n "$slot" ]; then
     case "$slot" in .*|*[!A-Za-z0-9._-]*) err "storage-start: invalid slot name"; return 1 ;; esac
@@ -366,6 +400,9 @@ crf_storage_start_admit() {
         || { err "storage-start: $metric below configured floor; preserving existing capacity"; return 1; }
     done
   done
+  if [ "${CRF_HOST_VIEW:-native}" = docker ]; then
+    crf_core_docker_storage_admit
+  fi
 }
 
 # A removed allocator's saved state is not proof of unused host capacity.
@@ -2454,6 +2491,14 @@ network_owned() {
 ensure_network() {
   [ "$NETWORK_ISOLATION" = "off" ] && return 0
   if docker network inspect "$RUNNER_NETWORK" >/dev/null 2>&1; then
+    if [ "${CRF_FIREWALL:-managed}" = unmanaged ]; then
+      if network_owned "$RUNNER_NETWORK" \
+        && [ "$(docker network inspect --format '{{.Driver}}' "$RUNNER_NETWORK")" = bridge ]; then
+        return 0
+      fi
+      err "dedicated runner networking requires an owned Docker bridge: $RUNNER_NETWORK"
+      return 1
+    fi
     if network_owned "$RUNNER_NETWORK"; then
       return 0
     fi
