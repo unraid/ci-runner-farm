@@ -418,7 +418,7 @@ place 4 ci-runner-build-9 >/dev/null || fail "placement failed"
 ) || exit 1
 
 # ---- usage through the Docker Engine API (CRF_HOST_VIEW=docker) ------------------
-# The Unraid 8 controller cannot read the host cgroup tree. A stub curl answers
+# The containerized controller cannot read the host cgroup tree. A stub curl answers
 # the stats endpoint from the same fake cpu.stat files (in nanoseconds, with
 # precpu_stats first so a reader that takes the first total_usage is caught),
 # or from an override in $tmp/stats/<id>, so both views must agree.

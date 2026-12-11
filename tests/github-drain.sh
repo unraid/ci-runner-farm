@@ -13,6 +13,7 @@ export TEST_ROOT="$work" PATH="$work/bin:$PATH"
 export TEST_SLOT=ci-runner-1 TEST_RUNNER=example-ci-runner-1-raabbcc
 export TEST_CONTAINER=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 export TEST_CONTROLLER=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+export TEST_MIRROR=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 export CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller
 export GH_SCOPE=org GH_OWNER=example-org RUNNER_DRAIN_GROUP_ID=23
 
@@ -49,8 +50,25 @@ if [ "$1" = inspect ] && [ "$4" = "$TEST_CONTROLLER" ]; then
   esac
   exit 0
 fi
+if [ "$1" = inspect ] && { [ "$4" = ci-runner-mirror ] || [ "$4" = "$TEST_MIRROR" ]; }; then
+  case "$3" in
+    *cache-root*)
+      root="$TEST_ROOT"
+      if [ -e "$TEST_ROOT/moved-cache" ]; then root="$root/previous-cache"; fi
+      printf 'ci-runner-farm/controller|%s\n' "$root" ;;
+    *resource*) echo true ;;
+    *role*) echo mirror ;;
+    *Id*) echo "$TEST_MIRROR" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
 case "$3" in
+  *cache-root*)
+    root="$TEST_ROOT"
+    if [ -e "$TEST_ROOT/moved-cache" ]; then root="$root/previous-cache"; fi
+    printf 'ci-runner-farm/controller|%s\n' "$root" ;;
   *workload.parent*) printf '%s\n' "ci-runner-farm/controller" ;;
   *runner-name*) printf '%s\n' "$TEST_RUNNER" ;;
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
@@ -122,6 +140,138 @@ gh_api() {
     *) return 1 ;;
   esac
 }
+
+# A controller request fences local admission before the drain gets the lock.
+export CRF_CONTROL_DIR="$work/control"
+mkdir "$CRF_CONTROL_DIR"
+runner_starts_allowed
+printf 'stop %032d\n' 1 >"$CRF_CONTROL_DIR/request"
+if runner_starts_allowed; then
+  echo 'admitted a runner after the controller stop request' >&2
+  exit 1
+fi
+rm "$CRF_CONTROL_DIR/request"
+runner_starts_allowed
+# These fixtures are called by the sourced runner engine.
+# shellcheck disable=SC2034,SC2329
+(
+  crf_storage_start_admit() { return 0; }
+  clear_dangling_endpoint() { printf 'stop %032d\n' 1 >"$CRF_CONTROL_DIR/request"; }
+  docker() { touch "$work/admitted"; }
+  ARGS=(example-image)
+  if run_owned_github_container 1; then
+    echo 'admitted a runner when Stop arrived during endpoint preparation' >&2
+    exit 1
+  fi
+  test ! -e "$work/admitted"
+)
+rm "$CRF_CONTROL_DIR/request"
+unset CRF_CONTROL_DIR
+
+# A route that can still receive repository jobs cannot qualify before Start.
+github_validate_drain_route
+touch "$work/public"
+if github_validate_drain_route; then
+  echo 'accepted a drain group with repository access' >&2
+  exit 1
+fi
+rm "$work/public"
+
+# A contended drain pass can retry. A lock error stops the transaction.
+# shellcheck disable=SC2329
+(
+  flock() {
+    test "$*" = "--timeout 20 --conflict-exit-code 75 8" || return 1
+    return "$lock_result"
+  }
+  result=0 lock_result=75
+  with_fleet_lock drain true || result=$?
+  test "$result" -eq 75
+  result=0 lock_result=71
+  with_fleet_lock drain true || result=$?
+  test "$result" -eq 1
+)
+
+# The controller's startup preflight only checks the drain group for GitHub
+# organization runners. Repository registrations can still wait for exit.
+# The fixture stops at provisioning, after the route decision.
+# shellcheck disable=SC2329
+(
+  runner_starts_allowed() { return 0; }
+  validate_runner_mode() { return 0; }
+  pool_tokens_ready() { return 0; }
+  pool_mode_enabled() { return 1; }
+  gitlab_validate_settings() { return 0; }
+  public_repo_problem() { return 0; }
+  gitlab_assert_no_orphan_manager_configs() { return 0; }
+  managed_names() { return 0; }
+  provision_preflight() { touch "$work/provisioning"; return 1; }
+  github_validate_drain_route() { touch "$work/checked-route"; return 1; }
+
+  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=org CI_PROVIDER=github cmd_start && exit 1
+  test -e "$work/checked-route" && test ! -e "$work/provisioning" || exit 1
+  rm -- "$work/checked-route"
+  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=github cmd_start && exit 1
+  test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
+  rm -- "$work/provisioning"
+  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=gitlab cmd_start && exit 1
+  test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
+  rm -- "$work/provisioning"
+)
+
+# Existing runners may only be adopted through the same Core cache binding.
+export CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work"
+controller_verify_runner_storage "$TEST_SLOT"
+test "$(mirror_resolve_owned_id)" = "$TEST_MIRROR"
+touch "$work/moved-cache"
+if controller_verify_runner_storage "$TEST_SLOT"; then
+  echo 'reused a runner from an earlier cache binding' >&2
+  exit 1
+fi
+if mirror_resolve_owned_id; then
+  echo 'reused an image cache mirror from an earlier binding' >&2
+  exit 1
+fi
+# The cleanup path calls the fixtures indirectly.
+# shellcheck disable=SC2329
+(
+  docker() {
+    case "$1" in
+      ps) echo ci-runner-validate-111111111111 ;;
+      rm) touch "$work/validation-removed" ;;
+      *) command docker "$@" ;;
+    esac
+  }
+  owned_container_snapshot() { printf '%s|github|validate|99|abc\n' "$TEST_CONTAINER"; }
+  if cleanup_orphan_github_validations; then
+    echo 'removed a validation container from an earlier binding' >&2
+    exit 1
+  fi
+  test ! -e "$work/validation-removed"
+)
+rm "$work/moved-cache"
+unset CRF_BOUND_CACHE_ROOT
+
+# A GitHub controller must leave host-package GitLab jobs and sidecars alone.
+# shellcheck disable=SC2329
+(
+  boot_autostart_stop() { return 0; }
+  recommendation_history_stop() { return 0; }
+  autoscale_stop() { return 0; }
+  imageupdate_stop() { return 0; }
+  lifecycle_stop() { return 0; }
+  reconcile_stop() { return 0; }
+  managed_names() { return 0; }
+  github_drain_recover() { return 0; }
+  gitlab_assert_no_orphan_manager_configs() { touch "$work/gitlab-cleanup"; }
+  gitlab_stop_cleanup() { touch "$work/gitlab-cleanup"; }
+  gitlab_cleanup_orphan_sidecars() { touch "$work/gitlab-cleanup"; }
+  cleanup_orphan_github_validations() { return 0; }
+  docker() { return 1; }
+  firewall_clear() { return 0; }
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" cmd_stop drained
+  test ! -e "$work/gitlab-cleanup"
+)
 
 expect() {
   local actual=0

@@ -183,7 +183,7 @@ if github_build_args 1 ci-runner-1 >/dev/null 2>"$tmp/kvm-host.err"; then fail "
   || fail "host-mode KVM error changed: $(cat "$tmp/kvm-host.err")"
 RUNNER_LABELS='self-hosted,unraid,build'
 
-# CRF_HOST_VIEW=docker (the Unraid 8 controller) has no /dev/kvm of its own.
+# CRF_HOST_VIEW=docker (the containerized controller) has no /dev/kvm of its own.
 # The engine learns the device's mode and group from one short-lived probe
 # container per engine process, run from the runner image without pulling,
 # networking, or the managed-runner label.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercises the Unraid 8 controller (controller/entrypoint.sh) with a fake
+# Exercises the containerized controller (controller/entrypoint.sh) with a fake
 # engine and a fake docker, and the image's docker wrapper:
 # 1. waits for a staged configuration, starts, writes a heartbeat; a "stop"
 #    request stops through the engine; clearing it starts again; SIGTERM
@@ -73,6 +73,7 @@ wait_count() { # verb at-least
 launch() {
   : >"$work/log"
   CRF_CFGDIR="$work/config" CRF_RUNDIR="$work/run" CRF_CONTROL_DIR="$work/control" \
+  CRF_BOUND_CACHE_ROOT="$work/cache" \
   CRF_CONTAINER_PARENT_LABEL="${PARENT_LABEL-net.unraid.plugin.workload.parent=ci-runner-farm/controller}" \
   CRF_CONTROLLER_ENGINE="$work/engine" CRF_CONTROLLER_HOOK_SOURCE="$work/hook.sh" \
   CRF_CONTROLLER_DOCKER="$work/docker" CRF_CONTROLLER_POLL_SECONDS=0.05 \
@@ -87,7 +88,7 @@ reset() {
     "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image" "$work/no-self" "$work/probe-image-env"
   mkdir -p "$work/config"
 }
-config() { printf '%s\n' "$@" >"$work/config/ci-runner-farm.cfg"; }
+config() { printf '%s\n' "CACHE_ROOT=\"$work/cache\"" "$@" >"$work/config/ci-runner-farm.cfg"; }
 
 # 1.
 reset
@@ -194,6 +195,18 @@ wait_for "$work/drain-env" "$(printf '%s\n' "$work/config" "$work/run/drain-gith
 [ "$(count start)" = 0 ] || fail "started while a stop was requested"
 terminate
 
+# Core can replace the controller after a cache rebind while the RAM snapshot
+# still names the previous folder. Neither Start nor Stop may use that path.
+reset
+config 'CI_PROVIDER="github"' "CACHE_ROOT=\"$work/previous-cache\""
+launch
+wait_for "$work/control/state" 'failed:restore the Core cache binding before changing a running farm'
+printf 'stop %s\n' "$request_id" >"$work/control/request"
+wait_for "$work/control/stop-result" "$request_id failed"
+[ "$(count start)" = 0 ] || fail "started with stale cache binding"
+[ "$(count stop-drained)" = 0 ] || fail "drained with stale cache binding"
+terminate
+
 # 3.
 reset
 config 'CI_PROVIDER="github"'
@@ -226,7 +239,7 @@ reset
 config 'CI_PROVIDER="gitlab"' ' SHARE_DOCKER_SOCK="true"' "STORAGE_START_GUARD='true'" ' NETWORK_ISOLATION=strict' \
   ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
-wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
+wait_for "$work/control/state" "failed:unsupported controller settings: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
 [ "$(count start)" = 0 ] || fail "started an unsupported configuration"
 terminate
 # Each one alone is refused too.
@@ -235,7 +248,7 @@ for refused in 'CI_PROVIDER="gitlab"|CI_PROVIDER=gitlab' 'SHARE_DOCKER_SOCK="tru
   reset
   config 'CI_PROVIDER="github"' "${refused%%|*}"
   launch
-  wait_for "$work/control/state" "failed:not supported in the Unraid 8 controller yet: ${refused#*|}"
+  wait_for "$work/control/state" "failed:unsupported controller settings: ${refused#*|}"
   [ "$(count start)" = 0 ] || fail "started with ${refused%%|*}"
   terminate
 done
@@ -259,6 +272,7 @@ SLOW
 chmod +x "$work/engine-slow"
 : >"$work/log"
 CRF_CFGDIR="$work/config" CRF_RUNDIR="$work/run" CRF_CONTROL_DIR="$work/control" \
+CRF_BOUND_CACHE_ROOT="$work/cache" \
 CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller \
 CRF_CONTROLLER_ENGINE="$work/engine-slow" CRF_CONTROLLER_HOOK_SOURCE="$work/hook.sh" \
 CRF_CONTROLLER_DOCKER="$work/docker" CRF_CONTROLLER_POLL_SECONDS=0.05 \
@@ -358,12 +372,23 @@ done
 
 # 8.
 printf '#!/bin/sh\nprintf "%%s\\n" "$*"\n' >"$work/real-docker"; chmod +x "$work/real-docker"
-w() { CRF_REAL_DOCKER="$work/real-docker" CRF_CONTAINER_PARENT_LABEL="${WL-net.unraid.plugin.workload.parent=p/w}" sh controller/docker-wrapper.sh "$@"; }
-[ "$(w run -d img)" = "run --label net.unraid.plugin.workload.parent=p/w -d img" ] || fail "run not labelled: $(w run -d img)"
-[ "$(w container create img)" = "container create --label net.unraid.plugin.workload.parent=p/w img" ] || fail "container create not labelled"
+w() { CRF_REAL_DOCKER="$work/real-docker" CRF_CONTAINER_PARENT_LABEL="${WL-net.unraid.plugin.workload.parent=p/w}" CRF_BOUND_CACHE_ROOT="${WR-$work/cache}" sh controller/docker-wrapper.sh "$@"; }
+labels="--label net.unraid.plugin.workload.parent=p/w --label net.unraid.ci-runner-farm.cache-root=$work/cache"
+[ "$(w run -d img)" = "run $labels -d img" ] || fail "run not labelled: $(w run -d img)"
+[ "$(w container create img)" = "container create $labels img" ] || fail "container create not labelled"
 [ "$(w ps -a)" = "ps -a" ] || fail "ps changed"
 [ "$(w --config /x pull img)" = "--config /x pull img" ] || fail "global options changed"
 [ "$(w network create net)" = "network create net" ] || fail "network create changed"
 if WL="" w run img 2>/dev/null; then fail "unlabelled run allowed"; fi
+if WR="" w run img 2>/dev/null; then fail "run allowed without a Core cache root"; fi
 [ "$(WL="" w ps)" = "ps" ] || fail "ps without a label changed"
+(
+  export CRF_CONTROL_DIR="$work/control"
+  mkdir -p "$CRF_CONTROL_DIR"
+  printf 'stop %032d\n' 1 >"$CRF_CONTROL_DIR/request"
+  if w run -d img 2>/dev/null || w container create img 2>/dev/null || w start runner 2>/dev/null || w container start runner 2>/dev/null; then
+    fail "Docker wrapper admitted a workload after Stop"
+  fi
+  [ "$(w rm runner)" = "rm runner" ] || fail "Stop prevented retirement"
+)
 echo "controller entrypoint: ok"

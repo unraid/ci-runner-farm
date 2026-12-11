@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Unraid 8 controller runs the engine with CRF_FIREWALL=unmanaged because
+# The containerized controller runs the engine with CRF_FIREWALL=unmanaged because
 # it cannot change host firewall rules. Off and isolate must not touch iptables;
 # strict must be refused rather than run unrestricted.
 set -euo pipefail
