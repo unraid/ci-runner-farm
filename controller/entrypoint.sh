@@ -56,6 +56,7 @@ export CRF_FIREWALL=unmanaged
 # Nor /dev/kvm or the host cgroup tree: the engine learns about /dev/kvm from a
 # probe container and runner CPU time from Docker's stats API.
 export CRF_HOST_VIEW=docker
+export CRF_DOCKER_CAPACITY_FILE="$CRF_CONTROL_DIR/docker-capacity"
 CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
 DRAIN_TOKEN_FILE="$CRF_RUNDIR/drain-github-token"
 
@@ -108,16 +109,13 @@ cfg_value() {
 # Engine settings this controller cannot honour yet. Refuse them by name
 # instead of failing later with an engine error that points elsewhere.
 # CPU_PINNING and the kvm label work through the Docker socket
-# (CRF_HOST_VIEW=docker). STORAGE_START_GUARD measures the host Docker data root
-# (needs daemon-owned Docker storage facts), and NETWORK_ISOLATION=strict
-# writes host firewall rules (needs a Core firewall operation).
+# (CRF_HOST_VIEW=docker). NETWORK_ISOLATION=strict writes host firewall rules.
 # SHARE_DOCKER_SOCK and CI_PROVIDER=gitlab would create containers on the host
 # daemon without Core's parent label.
 unsupported() {
   local found=""
   [ "$(cfg_value CI_PROVIDER)" = gitlab ] && found="$found CI_PROVIDER=gitlab"
   [ "$(cfg_value SHARE_DOCKER_SOCK)" = true ] && found="$found SHARE_DOCKER_SOCK"
-  [ "$(cfg_value STORAGE_START_GUARD)" = true ] && found="$found STORAGE_START_GUARD"
   [ "$(cfg_value NETWORK_ISOLATION)" = strict ] && found="$found NETWORK_ISOLATION=strict"
   printf '%s' "${found# }"
 }

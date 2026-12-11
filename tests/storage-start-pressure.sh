@@ -108,6 +108,43 @@ for INFO_MODE in failed malformed; do
   if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail 'unknown Docker root admitted'; fi
 done
 INFO_MODE=valid
+(
+  export CRF_HOST_VIEW=docker CRF_DOCKER_CAPACITY_FILE="$tmp/docker-capacity"
+  now="$(date +%s)"
+  for sample in "" "v1 $((now - 21)) 2000 20" "v1 $((now + 60)) 2000 20" \
+    "v1 $now 999 20" "v1 $now 2000 9" "v2 $now 2000 20" "v1 $now 2000 20 extra"; do
+    printf '%s\n' "$sample" > "$CRF_DOCKER_CAPACITY_FILE"
+    : > "$effects"
+    if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail "unsafe Core sample admitted: $sample"; fi
+    [ ! -s "$effects" ] || fail 'a rejected Core sample reached Docker mutation'
+  done
+  for inodes in 20 unlimited; do
+    printf 'v1 %s 2000 %s\n' "$now" "$inodes" > "$CRF_DOCKER_CAPACITY_FILE"
+    : > "$calls"
+    : > "$effects"
+    run_owned_github_container 1 > "$tmp/output" 2>&1 || fail 'healthy Core sample refused'
+    ! grep -qx info "$calls" || fail 'the controller inspected the daemon data root'
+    grep -qx run "$effects" || fail 'healthy Core sample skipped creation'
+  done
+  for tail in blank oversized nul; do
+    {
+      printf 'v1 %s 2000 20\n' "$now"
+      case "$tail" in
+        blank) printf '\n' ;;
+        oversized) printf '\n%.0s' {1..200} ;;
+        nul) printf '\0' ;;
+      esac
+    } > "$CRF_DOCKER_CAPACITY_FILE"
+    : > "$effects"
+    if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail "bad Core sample tail admitted: $tail"; fi
+    [ ! -s "$effects" ] || fail 'a malformed Core sample reached Docker mutation'
+  done
+  printf 'v1 %s 2000 20\n' "$now" > "$CRF_DOCKER_CAPACITY_FILE"
+  WB=999
+  : > "$effects"
+  if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail 'Core sample bypassed workspace pressure'; fi
+  [ ! -s "$effects" ] || fail 'workspace pressure reached Docker mutation'
+)
 for TIMEOUT_EXIT in 124 137; do
   if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail 'timed-out observation admitted'; fi
 done

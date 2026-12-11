@@ -236,15 +236,15 @@ terminate
 
 # 5.
 reset
-config 'CI_PROVIDER="gitlab"' ' SHARE_DOCKER_SOCK="true"' "STORAGE_START_GUARD='true'" ' NETWORK_ISOLATION=strict' \
+config 'CI_PROVIDER="gitlab"' ' SHARE_DOCKER_SOCK="true"' ' NETWORK_ISOLATION=strict' \
   ' CPU_PINNING="true"' 'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
-wait_for "$work/control/state" "failed:unsupported controller settings: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK STORAGE_START_GUARD NETWORK_ISOLATION=strict"
+wait_for "$work/control/state" "failed:unsupported controller settings: CI_PROVIDER=gitlab SHARE_DOCKER_SOCK NETWORK_ISOLATION=strict"
 [ "$(count start)" = 0 ] || fail "started an unsupported configuration"
 terminate
 # Each one alone is refused too.
 for refused in 'CI_PROVIDER="gitlab"|CI_PROVIDER=gitlab' 'SHARE_DOCKER_SOCK="true"|SHARE_DOCKER_SOCK' \
-  'STORAGE_START_GUARD="true"|STORAGE_START_GUARD' 'NETWORK_ISOLATION="strict"|NETWORK_ISOLATION=strict'; do
+  'NETWORK_ISOLATION="strict"|NETWORK_ISOLATION=strict'; do
   reset
   config 'CI_PROVIDER="github"' "${refused%%|*}"
   launch
@@ -252,9 +252,11 @@ for refused in 'CI_PROVIDER="gitlab"|CI_PROVIDER=gitlab' 'SHARE_DOCKER_SOCK="tru
   [ "$(count start)" = 0 ] || fail "started with ${refused%%|*}"
   terminate
 done
-# CPU pinning and the kvm label (global or in a pool) work through Docker.
+# The engine can now use Core capacity and a dedicated bridge.
 reset
 config 'CI_PROVIDER="github"' ' CPU_PINNING="true"' 'RUNNER_LABELS="self-hosted,kvm"' \
+  'STORAGE_START_GUARD="true"' 'STORAGE_START_MIN_BYTES="1000"' 'STORAGE_START_MIN_INODES="10"' \
+  'NETWORK_ISOLATION="isolate"' \
   'RUNNER_POOLS="v3|build|general-build|unraid,build,kvm|9|9|18|1|4|16g|img"'
 launch
 wait_for "$work/control/state" running
