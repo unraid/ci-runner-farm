@@ -397,6 +397,10 @@ controller_admission_open() {
     err "A controller Stop request is active; new runner starts are paused."
     return 1
   fi
+  if legacy_drain_pending; then
+    err "Graceful Stop is pending. Retry Stop to finish the drain."
+    return 1
+  fi
 }
 
 controller_cache_binding_matches() {
@@ -3263,8 +3267,11 @@ provision_preflight() {
 # a "try" that finds the lock busy records that it skipped.
 with_fleet_lock() {
   local mode="$1"; shift
-  local lock_conflict=1
+  local lock_conflict=1 lock_wait=20
   [ "$mode" != drain ] || lock_conflict=75
+  if [ "$mode" = stop ] && { legacy_drain_enabled || legacy_drain_pending; }; then
+    lock_wait=920
+  fi
   if [ "$mode" = try ]; then
     ( crf_fleet_lock_requested
       flock -n 8 || { crf_fleet_lock_timing busy "$1"; exit 0; }
@@ -3274,7 +3281,7 @@ with_fleet_lock() {
   else
     ( crf_fleet_lock_requested
       lock_status=0
-      flock --timeout 20 --conflict-exit-code "$lock_conflict" 8 || lock_status=$?
+      flock --timeout "$lock_wait" --conflict-exit-code "$lock_conflict" 8 || lock_status=$?
       if [ "$lock_status" -ne 0 ]; then
         if [ "$lock_status" -eq "$lock_conflict" ]; then
           crf_fleet_lock_timing busy "$1"
@@ -3313,6 +3320,106 @@ crf_fleet_lock_timing() {
   crf_timing_write "op=lock subject=${2:--} rc=$1 $line"
 }
 cmd_restart() { cmd_stop || return 1; reload_locked_snapshot || return 1; cmd_start; }
+
+legacy_drain_pending() {
+  [ -z "${CRF_CONTROL_DIR:-}${CRF_BOUND_CACHE_ROOT:-}" ] && { [ -e "$CFGDIR/graceful-stop" ] || [ -L "$CFGDIR/graceful-stop" ]; }
+}
+
+legacy_drain_enabled() {
+  [ -z "${CRF_CONTROL_DIR:-}${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CI_PROVIDER" = github ] && [ -n "$RUNNER_DRAIN_GROUP_ID" ]
+}
+
+legacy_drain_begin() {
+  local marker="$CFGDIR/graceful-stop" root record
+  if [ "$CI_PROVIDER" != github ] || [ "$GH_SCOPE" != org ] || [[ ! "$RUNNER_DRAIN_GROUP_ID" =~ ^[1-9][0-9]{0,14}$ ]]; then
+    err "Graceful Stop requires GitHub organization scope and a positive runner drain group ID."
+    return 1
+  fi
+  [[ "$GH_OWNER" =~ ^[a-zA-Z0-9-]+$ ]] || { err "Set a GitHub organization owner before using Graceful Stop."; return 1; }
+  root="$(crf_safe_cache_root)" || return 1
+  record="$(printf '%s\n%s' "$GH_OWNER" "$root")"
+  if legacy_drain_pending; then
+    if [ ! -f "$marker" ] || [ -L "$marker" ] || [ "$(head -c 4096 -- "$marker")" != "$record" ]; then
+      err "Restore the GitHub organization and cache folder from the pending Graceful Stop before retrying."
+      return 1
+    fi
+  else
+    github_drain_record "$marker" "$record" || return 1
+  fi
+}
+
+# Children inherit the fleet lock from the caller, including the detached UI
+# worker. Never let an internal drain command act without that exact lock.
+legacy_drain_lock_held() {
+  [ "/proc/$$/fd/8" -ef "$RUNDIR/fleet.lock" ] && flock -n 8
+}
+
+legacy_drain_pass() {
+  legacy_drain_lock_held && legacy_drain_pending && legacy_drain_begin || return 1
+  cmd_stop drained
+}
+
+legacy_drain_wait() {
+  local deadline=$((SECONDS + 900)) remaining rc
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    remaining=$((deadline - SECONDS))
+    rc=0
+    timeout --kill-after=10 "$remaining" "$0" legacy-drain-pass || rc=$?
+    case "$rc" in
+      0) rm -- "$CFGDIR/graceful-stop" && sync -f "$CFGDIR"; return $? ;;
+      75)
+        remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || break
+        sleep "$((remaining < 15 ? remaining : 15))"
+        ;;
+      124|137) break ;;
+      *) err "Graceful Stop is incomplete. Review the log and retry Stop."; return 1 ;;
+    esac
+  done
+  err "Graceful Stop timed out. Unfinished runners are preserved. Retry Stop to finish the drain."
+  return 1
+}
+
+legacy_drain_worker() {
+  legacy_drain_lock_held && legacy_drain_pending || return 1
+  local action="$1" ready="$2"
+  case "$action" in stop|restart) ;; *) return 1 ;; esac
+  case "$ready" in "$RUNDIR"/.graceful-stop-ready.*) ;; *) return 1 ;; esac
+  [ -f "$ready" ] && [ ! -L "$ready" ] && printf 'ready\n' >"$ready" || return 1
+  log "Graceful $action started."
+  "cmd_$action" || { err "Graceful $action failed. Review the errors above."; return 1; }
+  log "Graceful $action completed."
+}
+
+cmd_fleet_ui() {
+  local action="$1"
+  case "$action" in stop|restart) ;; *) return 1 ;; esac
+  if ! legacy_drain_enabled && ! legacy_drain_pending; then
+    "cmd_$action"
+    return
+  fi
+
+  # Prepare the durable fence before returning to the web page. The worker
+  # keeps the same open fleet-lock descriptor after the request returns.
+  local drain_log="$RUNDIR/graceful-stop.log" ready worker i
+  legacy_drain_begin || return 1
+  (umask 077; : >"$drain_log") || return 1
+  ready="$(umask 077; mktemp "$RUNDIR/.graceful-stop-ready.XXXXXX")" || return 1
+  nohup "$0" legacy-drain-worker "$action" "$ready" </dev/null >>"$drain_log" 2>&1 &
+  worker=$!
+  for ((i=0; i<40; i++)); do
+    if grep -Fxq ready "$ready"; then
+      rm -- "$ready"
+      log "Graceful $action requested. Check the Fleet log for progress."
+      return 76
+    fi
+    kill -0 "$worker" 2>/dev/null || break
+    sleep 0.05
+  done
+  rm -- "$ready"
+  err "Could not confirm that Graceful $action started. Check the Fleet log and retry."
+  return 1
+}
 
 # Operator convenience: (re)start the shared image cache + regenerate the runner DinD
 # config to match — WITHOUT a full fleet Start/Restart (useful after changing
@@ -3529,7 +3636,7 @@ cmd_start() {
   validate_runner_mode || { err "$POOL_CONFIG_ERROR"; return 1; }
   local start_failed=0
   pool_tokens_ready || { err "one or more required $(provider_token_name) credentials are missing or invalid"; return 1; }
-  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CI_PROVIDER" = github ] && [ "$GH_SCOPE" = org ]; then
+  if legacy_drain_enabled || { [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CI_PROVIDER" = github ] && [ "$GH_SCOPE" = org ]; }; then
     github_validate_drain_route || return 1
   fi
   if [ "$CI_PROVIDER" = gitlab ] && ! pool_mode_enabled; then gitlab_validate_settings || return 1; fi
@@ -3737,6 +3844,11 @@ cleanup_orphan_github_validations() {
 # container is removed here, not the cached layers.
 cmd_stop() {
   local mode="${1:-legacy}"
+  if [ "$mode" = legacy ] && { legacy_drain_enabled || legacy_drain_pending; }; then
+    legacy_drain_begin || return 1
+    legacy_drain_wait
+    return
+  fi
   controller_cache_binding_matches || return 1
   # Cancel every process that can create fleet resources before examining the
   # current Docker state. In particular, a sleeping boot worker must not wake
@@ -3747,7 +3859,7 @@ cmd_stop() {
   imageupdate_stop || return 1
   lifecycle_stop || return 1
   reconcile_stop || return 1
-  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc
+  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc snapshot id provider gitlab_quiesce_pid=""
   if [ "$mode" = legacy ]; then
     quiesce_gitlab_managers_for_stop || return 1
   fi
@@ -3756,9 +3868,20 @@ cmd_stop() {
   if [ "$mode" = drained ]; then
     controller_verify_runner_storage "$names" || return 1
     github_drain_recover || { err "could not recover interrupted runner cleanup"; return 1; }
+    if legacy_drain_pending; then
+      # Send GitLab's normal graceful shutdown while GitHub runners leave
+      # routing. Neither provider waits for the other before starting.
+      quiesce_gitlab_managers_for_stop &
+      gitlab_quiesce_pid=$!
+    fi
     # No global cleanup until every runner has left routing and stopped.
     while IFS= read -r c; do
       [ -n "$c" ] || continue
+      if legacy_drain_pending; then
+        snapshot="$(managed_runner_snapshot "$c")" || { stop_failed=1; continue; }
+        IFS='|' read -r id provider _ <<< "$snapshot"
+        [ "$provider" != gitlab ] || continue
+      fi
       rc=0
       github_drain_runner "$c" || rc=$?
       case "$rc" in
@@ -3767,9 +3890,20 @@ cmd_stop() {
         *) stop_failed=1 ;;
       esac
     done <<< "$names"
+    if [ -n "$gitlab_quiesce_pid" ]; then wait "$gitlab_quiesce_pid" || stop_failed=1; fi
     [ "$stop_failed" -eq 0 ] || return 1
     [ "$drain_waiting" -eq 0 ] || return 75
     names="$(managed_names)" || return 1
+    if legacy_drain_pending && [ -n "$names" ]; then
+      # The remaining GitLab managers have completed graceful shutdown.
+      while IFS= read -r c; do
+        snapshot="$(managed_runner_snapshot "$c")" || return 1
+        IFS='|' read -r id provider _ <<< "$snapshot"
+        [ "$provider" = gitlab ] || { err "runner ownership changed during drain"; return 1; }
+        remove_runner "$c" true "$id" "$provider" || return 1
+      done <<< "$names"
+      names="$(managed_names)" || return 1
+    fi
   fi
   if [ -z "$names" ]; then
     log "no managed runners running"
@@ -4082,6 +4216,7 @@ cmd_credential_clear_registry_token() {
 
 cmd_scale() {
   local target="$1" failed=0
+  controller_admission_open || return 1
   pool_mode_enabled && { err "manual scale is not available in named-pool mode; edit each pool's fixed capacity and restart the fleet"; return 1; }
   # Server-side validate + clamp. The form's max="20" is presentation-only, so a
   # crafted POST (n=99999) would otherwise drive an unbounded provisioning loop —
@@ -5095,7 +5230,10 @@ cmd_status_json() {
   fi
   local recommendations; recommendations="$(cmd_recommendations_json 2>/dev/null)"
   [ -n "$recommendations" ] || recommendations='{"version":1,"source":"live-heuristic","confidence":"low","queue":{"count":-1,"age":999999},"usage_age":999999,"history":{"keys":0,"samples":0,"last_completed":0,"retention_days":90},"summary":"Recommendation data is temporarily unavailable.","recommendations":[],"jobs":[]}'
-  echo "{\"provider\":\"$CI_PROVIDER\",\"mode\":\"$RUNNER_MODE\",\"count\":$(echo "$names" | grep -c . ),\"configured\":${configured},\"token\":$(pool_tokens_ready 2>/dev/null && echo true || echo false),\"autoscale\":\"${as} [${AUTOSCALE_MIN}-${AUTOSCALE_MAX}, buffer ${AUTOSCALE_MIN_IDLE}]${growth}\",\"image_autoupdate\":\"$(echo "$iu" | json_escape)\",\"warning\":\"${warn}\",\"security\":\"${sec}\",\"stale\":${stalec},\"pools\":${pools},\"recommendations\":${recommendations},\"docker_store_budget\":${store_budget},\"runners\":${out}}"
+  local graceful=false pending=false
+  legacy_drain_enabled && graceful=true
+  legacy_drain_pending && pending=true
+  echo "{\"provider\":\"$CI_PROVIDER\",\"mode\":\"$RUNNER_MODE\",\"count\":$(echo "$names" | grep -c . ),\"configured\":${configured},\"token\":$(pool_tokens_ready 2>/dev/null && echo true || echo false),\"autoscale\":\"${as} [${AUTOSCALE_MIN}-${AUTOSCALE_MAX}, buffer ${AUTOSCALE_MIN_IDLE}]${growth}\",\"image_autoupdate\":\"$(echo "$iu" | json_escape)\",\"warning\":\"${warn}\",\"security\":\"${sec}\",\"stale\":${stalec},\"graceful_stop\":${graceful},\"graceful_stop_pending\":${pending},\"pools\":${pools},\"recommendations\":${recommendations},\"docker_store_budget\":${store_budget},\"runners\":${out}}"
 }
 
 # Aggregate-only status for the Main -> Dashboard nchan widget: {count,up,busy,idle}.
@@ -5235,6 +5373,10 @@ $daemon"
 cmd_prune_completed_docker() {
   local mode="${1:---dry-run}" names c snapshot id provider role index gen state root store bind refs kind ref
   case "$mode" in --dry-run|--apply|--pressure) ;; *) return 1 ;; esac
+  if [ "$mode" != --dry-run ] && legacy_drain_pending; then
+    err "Graceful Stop is pending. Retry Stop before pruning completed runners."
+    return 1
+  fi
   names="$(managed_names)" || return 1
   while IFS= read -r c; do
     [ -n "$c" ] || continue
@@ -5626,7 +5768,10 @@ cmd_build_status() {
 # tmpfs, or boot.log before a daemon ran, minus Docker's noisy swap-limit warning.
 cmd_farm_log() {
   local as="$RUNDIR/autoscale.log" lc="$RUNDIR/lifecycle.log" bt="$CFGDIR/boot.log" txt
-  if [ -f "$as" ] || [ -f "$lc" ]; then
+  local drain="$RUNDIR/graceful-stop.log"
+  if [ -f "$drain" ] && { legacy_drain_pending || { [ "$drain" -nt "$as" ] && [ "$drain" -nt "$lc" ]; }; }; then
+    txt="$(tail -n 60 "$drain" | redact_log_stream)"
+  elif [ -f "$as" ] || [ -f "$lc" ]; then
     txt="$(
       {
         [ -f "$as" ] && tail -n 150 "$as"
@@ -5793,9 +5938,12 @@ case "${1:-status}" in
   start)        with_fleet_lock wait cmd_start ;;
   boot-autostart)   cmd_boot_autostart ;;
   docker-stopping)  cmd_docker_stopping ;;
-  stop)         with_fleet_lock wait cmd_stop ;;
+  stop)         with_fleet_lock stop cmd_stop ;;
   stop-drained) with_fleet_lock drain cmd_stop drained ;;
-  restart)      with_fleet_lock wait cmd_restart ;;
+  fleet-ui)     with_fleet_lock wait cmd_fleet_ui "${2:-}" ;;
+  legacy-drain-worker) legacy_drain_worker "${2:-}" "${3:-}" ;;
+  legacy-drain-pass) legacy_drain_pass ;;
+  restart)      with_fleet_lock stop cmd_restart ;;
   mirror-up)    with_fleet_lock wait cmd_mirror_up ;;
   scale)        with_fleet_lock wait cmd_scale "${2:?usage: scale <N>}" ;;
   status)       cmd_status ;;

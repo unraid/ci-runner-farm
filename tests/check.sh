@@ -41,6 +41,7 @@ bash tests/autoscale-queue.sh
 bash tests/imageupdate-drift.sh
 bash tests/github-liveness.sh
 bash tests/github-drain.sh
+bash tests/legacy-graceful-stop.sh
 bash tests/runner-registration.sh
 bash tests/github-rate-budget.sh
 bash tests/github-app-auth.sh

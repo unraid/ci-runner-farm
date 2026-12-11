@@ -34,7 +34,7 @@ $defaults = [
   'GITLAB_URL'=>'https://gitlab.com', 'GITLAB_RUNNER_IMAGE'=>'gitlab/gitlab-runner:alpine', 'GITLAB_PROJECTS'=>'',
   'GITLAB_SHUTDOWN_TIMEOUT'=>'7200',
   'GITLAB_ALLOWED_IMAGES'=>'', 'GITLAB_ALLOWED_SERVICES'=>'', 'GITLAB_PULL_POLICY'=>'auto', 'GITLAB_SHM_SIZE'=>'0',
-  'RUNNER_GROUP'=>'', 'GH_APP_ID'=>'', 'GH_APP_INSTALLATION_ID'=>'', 'RUNNER_COUNT'=>'4', 'RUNNER_LABELS'=>'self-hosted,unraid,build',
+  'RUNNER_GROUP'=>'', 'RUNNER_DRAIN_GROUP_ID'=>'', 'GH_APP_ID'=>'', 'GH_APP_INSTALLATION_ID'=>'', 'RUNNER_COUNT'=>'4', 'RUNNER_LABELS'=>'self-hosted,unraid,build',
   'RUNNER_MODE'=>'single', 'RUNNER_POOLS'=>'',
   'RUNNER_CPUS'=>'', 'CPU_PINNING'=>'false', 'CPU_PINNING_WHOLE_CORES'=>'false', 'RUNNER_MEMORY'=>'16g', 'EPHEMERAL'=>'false', 'RUN_AS_ROOT'=>'false',
   'IMAGE_SOURCE'=>'builtin', 'IMAGE'=>'', 'REGISTRY_SERVER'=>'', 'REGISTRY_USERNAME'=>'',
@@ -214,6 +214,13 @@ _(Runner group)_:
 
 :crf_group_plug:
 > Optional runner group (org scope) to restrict which repos may use the pool — e.g. exclude public repos so fork PRs never run here.
+:end
+
+_(Graceful Stop group ID)_:
+: <input type="text" name="RUNNER_DRAIN_GROUP_ID" value="<?=crf_g($cfg,'RUNNER_DRAIN_GROUP_ID')?>" inputmode="numeric" pattern="[1-9][0-9]{0,14}" maxlength="15">
+
+:crf_drain_group_plug:
+> Optional for organization runners. Enter the ID of a private runner group with selected repositories and an empty repository list. Stop and Restart withdraw runners into that group and let active jobs finish. Leave blank for the existing Stop behavior.
 :end
 
 _(GitHub App ID)_:
@@ -751,7 +758,7 @@ function crfFieldVisible(name,on){
 function crfProviderChange(){
   const sel=document.getElementsByName('CI_PROVIDER')[0], provider=sel&&sel.value==='gitlab'?'gitlab':'github';
   document.querySelectorAll('[data-provider]').forEach(el=>{el.style.display=el.dataset.provider===provider?'':'none';});
-  ['GH_SCOPE','GH_OWNER','GH_REPOS','RUNNER_GROUP','GH_APP_ID','GH_APP_INSTALLATION_ID','RUNNER_LABELS','RUN_AS_ROOT','WORK_TMPFS_SIZE','CPU_PINNING','CPU_PINNING_WHOLE_CORES'].forEach(n=>crfFieldVisible(n,provider==='github'));
+  ['GH_SCOPE','GH_OWNER','GH_REPOS','RUNNER_GROUP','RUNNER_DRAIN_GROUP_ID','GH_APP_ID','GH_APP_INSTALLATION_ID','RUNNER_LABELS','RUN_AS_ROOT','WORK_TMPFS_SIZE','CPU_PINNING','CPU_PINNING_WHOLE_CORES'].forEach(n=>crfFieldVisible(n,provider==='github'));
   ['GITLAB_URL','GITLAB_RUNNER_IMAGE','GITLAB_PROJECTS','GITLAB_SHUTDOWN_TIMEOUT','GITLAB_ALLOWED_IMAGES','GITLAB_ALLOWED_SERVICES','GITLAB_PULL_POLICY','GITLAB_SHM_SIZE'].forEach(n=>crfFieldVisible(n,provider==='gitlab'));
   const ephemeral=document.getElementsByName('EPHEMERAL')[0], gitlabEphemeral=document.getElementById('crfs-gitlab-ephemeral');
   if(ephemeral)ephemeral.style.display=provider==='github'?'':'none';

@@ -959,11 +959,48 @@ github_drain_recover() {
       *) return 1 ;;
     esac
     [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
-    [ "$phase" = retiring ] && ! grep -q "|$slot$" <<< "$containers" || return 1
+    case "$phase" in retiring|retiring-keep-storage) ;; *) return 1 ;; esac
+    ! grep -q "|$slot$" <<< "$containers" || return 1
     [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
-    github_purge_drained_storage "$slot" || return 1
+    if [ "$phase" = retiring ]; then github_purge_drained_storage "$slot" || return 1; fi
     rm -- "$path" || return 1
   done
+}
+
+github_verify_legacy_drain_cache() {
+  local id="$1" slot="$2" root label mounts destination source spec expected verified=false
+  root="$(crf_safe_cache_root)" || return 1
+  label="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.ci-runner-farm.cache-root"}}' "$id")" || return 1
+  case "$label" in
+    "$root") return 0 ;;
+    ''|'<no value>') ;;
+    *) return 1 ;;
+  esac
+  # Older host-package runners carry no cache label. Require an exact farm
+  # bind under the current root, and reject contradictory slot mounts.
+  mounts="$(timeout 10 docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{printf "%s|%s\n" .Destination .Source}}{{end}}{{end}}' "$id")" || return 1
+  while IFS='|' read -r destination source; do
+    [ -n "$source" ] || continue
+    source="$(realpath -m -- "$source")" || return 1
+    case "$destination|$source" in
+      "/var/lib/docker|$root/docker/$slot"|"/_work|$root/work/$slot"|"/_work|$root/work/$slot/workspace") verified=true ;;
+      '/var/lib/docker|'*|'/_work|'*) return 1 ;;
+      "/var/lib/containers/storage|$root/work/$slot/podman-root"|"/home/runner/.local/share/containers/storage|$root/work/$slot/podman-runner") verified=true ;;
+      '/var/lib/containers/storage|'*|'/home/runner/.local/share/containers/storage|'*) return 1 ;;
+      *)
+        for spec in $CACHE_MOUNTS; do
+          [ "${spec#*:}" = "$destination" ] || continue
+          expected="$(crf_safe_mount_subdir "${spec%%:*}")" || continue
+          if [ "$source" = "$expected" ]; then verified=true; fi
+        done ;;
+    esac
+  done <<< "$mounts"
+  [ "$verified" = false ] || return 0
+  # A pre-upgrade runner with a temporary workspace and no slot binds can
+  # retire its registration and container. Preserve any unproven host storage.
+  local tmpfs
+  tmpfs="$(timeout 10 docker inspect --format '{{index .HostConfig.Tmpfs "/_work"}}' "$id")" || return 1
+  case "$tmpfs" in ''|'<no value>') return 1 ;; *) return 2 ;; esac
 }
 
 # Run under the fleet lock after replacement workers have stopped. Preserve
@@ -972,15 +1009,30 @@ github_drain_recover() {
 github_drain_runner() {
   local slot="$1" snapshot id provider parent base name state registration runner_id busy group membership retired_id
   local record_dir record_path recorded_slot recorded_base recorded_name phase
+  local cache_proof=0 retirement=retiring
   local state_format='{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}'
   snapshot="$(managed_runner_snapshot "$slot")" || return 1
   IFS='|' read -r id provider _ <<< "$snapshot"
-  [ "$provider" = github ] || { err "unsupported provider in controller drain for $slot"; return 1; }
-  parent="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}' "$id")" || return 1
-  [ -n "$parent" ] && [ "net.unraid.plugin.workload.parent=$parent" = "${CRF_CONTAINER_PARENT_LABEL:-}" ] \
-    || { err "cannot verify controller ownership for $slot"; return 1; }
+  [ "$provider" = github ] || { err "Graceful GitHub Stop cannot drain $provider runner $slot"; return 1; }
+  if legacy_drain_pending; then
+    github_verify_legacy_drain_cache "$id" "$slot" || cache_proof=$?
+    case "$cache_proof" in
+      0) ;;
+      2) retirement=retiring-keep-storage ;;
+      *) err "cannot verify the cache folder for $slot; preserving the runner"; return 1 ;;
+    esac
+  else
+    parent="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}' "$id")" || return 1
+    [ -n "$parent" ] && [ "net.unraid.plugin.workload.parent=$parent" = "${CRF_CONTAINER_PARENT_LABEL:-}" ] \
+      || { err "cannot verify controller ownership for $slot"; return 1; }
+  fi
   base="$(github_drain_runner_base "$id")" || { err "cannot verify registration scope for $slot"; return 1; }
   name="$(timeout 10 docker inspect --format "{{index .Config.Labels \"$GITHUB_RUNNER_NAME_LABEL\"}}" "$id")" || return 1
+  if legacy_drain_pending && { [ -z "$name" ] || [ "$name" = '<no value>' ]; }; then
+    local environment
+    environment="$(timeout 10 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id")" || return 1
+    name="$(printf '%s\n' "$environment" | sed -n 's/^RUNNER_NAME=//p')"
+  fi
   case "$name" in
     *-"$slot"|*-"$slot"-r[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
     *) err "cannot verify runner identity for $slot"; return 1 ;;
@@ -998,8 +1050,9 @@ github_drain_runner() {
     [[ "$runner_id" = absent || "$runner_id" =~ ^[1-9][0-9]*$ ]] || return 1
     case "$phase" in
       draining) ;;
-      retiring)
+      retiring|retiring-keep-storage)
         case "$state" in 'created|false|false|false|0'|'exited|false|false|false|0') ;; *) return 1 ;; esac
+        if [ "$phase" = retiring-keep-storage ]; then retirement="$phase"; fi
         ;;
       *) return 1 ;;
     esac
@@ -1059,9 +1112,9 @@ github_drain_runner() {
     GH_API_NO_CACHE=1 gh_api DELETE "$base/actions/runners/$runner_id" >/dev/null || return 1
     [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
   fi
-  github_drain_record "$record_path" "$slot|$base|$name|$runner_id|retiring" || return 1
+  github_drain_record "$record_path" "$slot|$base|$name|$runner_id|$retirement" || return 1
   timeout 30 docker rm "$id" >/dev/null || return 1
-  github_purge_drained_storage "$slot" || return 1
+  if [ "$retirement" = retiring ]; then github_purge_drained_storage "$slot" || return 1; fi
   rm -- "$record_path"
 }
 
@@ -1532,6 +1585,10 @@ github_build_args() {
     -e RUNNER_WORKDIR="/_work"
     -e npm_config_cache="/home/runner/.npm"
   )
+  local cache_binding
+  if [ -z "${CRF_BOUND_CACHE_ROOT:-}" ] && cache_binding="$(crf_safe_cache_root 2>/dev/null)"; then
+    ARGS+=( --label "net.unraid.ci-runner-farm.cache-root=$cache_binding" )
+  fi
   github_pool_labels_exact && ARGS+=( -e NO_DEFAULT_LABELS=true )
   [ -z "$kvm_gid" ] || ARGS+=( --device /dev/kvm --group-add "$kvm_gid" -e "KVM_GID=$kvm_gid" )
   [ "$EPHEMERAL" = "true" ] && ARGS+=( -e EPHEMERAL="true" )
