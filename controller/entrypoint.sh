@@ -6,13 +6,14 @@
 # Core's plugin runtime root, which Core mounts at the same path on the host
 # and in this container, so paths the engine hands to Docker are host paths.
 #
-#   control/request    written by the plugin: "stop" stops and removes every
-#                      runner (the engine's stop).
+#   control/request    written by the plugin: "stop <id>" asks every runner
+#                      to drain. A legacy "stop" is also accepted.
 #   control/state      written here: waiting:configuration, starting, running,
 #                      degraded:<reason>, stopping, stopped, detached, or
 #                      failed:<reason>.
 #   control/heartbeat  written here every poll: seconds since the epoch, so
 #                      the plugin can tell a live state from a stale one.
+#   control/stop-result  written here after a drain finishes or fails.
 #
 # A failed start is retried with backoff (GitHub or the pool may not be ready
 # yet at boot). Runners are never stopped because of a failure.
@@ -36,6 +37,9 @@ BUILTIN_IMAGE="${CRF_CONTROLLER_BUILTIN_IMAGE:-ci-runner-farm-runner:latest}"
 LIFECYCLE_CHECK_EVERY="${CRF_CONTROLLER_LIFECYCLE_CHECK_EVERY:-6}"   # polls; about 30 s
 RETRY_MIN_POLLS="${CRF_CONTROLLER_RETRY_MIN_POLLS:-6}"               # about 30 s
 RETRY_MAX_POLLS="${CRF_CONTROLLER_RETRY_MAX_POLLS:-120}"             # about 10 min
+STOP_WAIT_SECONDS="${CRF_CONTROLLER_STOP_WAIT_SECONDS:-900}"
+STOP_POLL_SECONDS="${CRF_CONTROLLER_STOP_POLL_SECONDS:-15}"
+[[ "$STOP_WAIT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "invalid stop wait" >&2; exit 64; }
 
 : "${CRF_CFGDIR:?CRF_CFGDIR must name the staged configuration directory}"
 : "${CRF_RUNDIR:?CRF_RUNDIR must name the runtime directory}"
@@ -69,11 +73,18 @@ request() {
   printf '%s' "$value"
 }
 
+is_stop_request() {
+  local value="$1"
+  [ "$value" = stop ] || [[ "$value" =~ ^stop\ [0-9a-f]{32}$ ]]
+}
+
+stop_requested() { is_stop_request "$(request)"; }
+
 # One poll interval. Returns 1 when a stop was requested meanwhile.
 pause() {
   sleep "$POLL_SECONDS" & wait $!
   heartbeat
-  [ "$(request)" != stop ]
+  ! stop_requested
 }
 
 # The last value of KEY in the staged configuration, parsed as the engine's
@@ -134,7 +145,11 @@ engine() {
   local rc
   ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
   HEARTBEAT_PID=$!
-  "$ENGINE" "$@" &
+  if [ "$1" = stop-drained ]; then
+    timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+  else
+    "$ENGINE" "$@" &
+  fi
   wait $!
   rc=$?
   kill "$HEARTBEAT_PID" 2>/dev/null
@@ -143,18 +158,45 @@ engine() {
   return "$rc"
 }
 
-# A full stop: the engine stops every runner, deregisters it from GitHub and
-# removes its container, like Stop on the Unraid 7 settings page. Runners left
-# by an earlier controller are included. Then wait for the plugin to clear the
-# request and start over.
+stop_result() {
+  local tmp="$CRF_CONTROL_DIR/.stop-result.$$"
+  printf '%s %s\n' "$1" "$2" >"$tmp" && mv -f -- "$tmp" "$CRF_CONTROL_DIR/stop-result"
+}
+
+# The engine closes local admission and removes only runners that have
+# completed work. A waiting or failed drain leaves the stop request in effect.
 stop_fleet() {
-  state "stopping"
-  if engine stop; then
-    state "stopped"
-  else
-    state "failed:engine stop failed (see the controller log)"
-  fi
-  while [ "$(request)" = stop ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
+  local intent id rc deadline remaining outcome
+  while intent="$(request)"; is_stop_request "$intent"; do
+    id="${intent#stop }"
+    deadline=$((SECONDS + STOP_WAIT_SECONDS))
+    outcome="failed"
+    state "stopping"
+    while [ "$(request)" = "$intent" ]; do
+      remaining=$((deadline - SECONDS))
+      [ "$remaining" -gt 0 ] || break
+      rc=0
+      # The pass itself is bounded too. On timeout, the engine retains any
+      # unfinished runner and its registration for a later drain retry.
+      engine stop-drained "$remaining" || rc=$?
+      case "$rc" in
+        0) outcome="stopped"; break ;;
+        75)
+          [ "$SECONDS" -lt "$deadline" ] || break
+          sleep "$STOP_POLL_SECONDS" & wait $!
+          heartbeat
+          ;;
+        *) break ;;
+      esac
+    done
+    if [ "$outcome" = stopped ]; then
+      state "stopped"
+    else
+      state "failed:runner drain incomplete (see the controller log)"
+    fi
+    stop_result "$id" "$outcome"
+    while [ "$(request)" = "$intent" ]; do sleep "$POLL_SECONDS" & wait $!; heartbeat; done
+  done
   exec "$0"
 }
 
@@ -208,7 +250,7 @@ if ! install -d -m 0755 -- "$helpers" \
 fi
 export CRF_JOB_CLEANUP_SCRIPT="$helpers/runner-job-cleanup.sh"
 
-[ "$(request)" = stop ] && stop_fleet
+stop_requested && stop_fleet
 
 # Supervise a running fleet. Returns when a stop is requested.
 supervise() {

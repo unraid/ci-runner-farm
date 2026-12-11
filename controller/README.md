@@ -27,18 +27,28 @@ same path, and the DinD job-completed hook is staged under `CRF_RUNDIR`
 
 Control files:
 
-- `control/request`: the plugin writes `stop` to stop and remove every
-  runner, including runners an earlier controller left running. This is the
-  engine's `stop`, the same as Stop on the Unraid 7 settings page: it
-  deregisters runners from GitHub and does not wait for running jobs. To
-  drain first, set the pools to zero (the converge does this) and wait until
-  no runner is busy. Removing the file starts the farm again.
+- `control/request`: the plugin writes `stop <id>` to drain the farm. The
+  controller stops local replacement, withdraws live organization runners
+  from GitHub routing, and waits for jobs to finish before removal. Removing
+  the request starts the farm again.
 - `control/state`: the controller writes `waiting:configuration`, `starting`,
   `running`, `degraded:<reason>`, `stopping`, `stopped`, `detached` or
   `failed:<reason>`. Core starts the controller as soon as the plugin is
   active, so it waits for the plugin to stage a configuration.
 - `control/heartbeat`: seconds since the epoch, written every poll, so the
   plugin can tell a live state from one left by a controller that died.
+- `control/stop-result`: the request ID and its `stopped` or `failed`
+  result. The plugin checks the ID and heartbeat before reporting completion.
+
+Set `RUNNER_DRAIN_GROUP_ID` to the numeric ID of an organization runner
+group with selected repository access and an empty repository list. The
+controller verifies this policy before moving each live runner. Use an
+organization-scoped GitHub App with write access to self-hosted runners.
+Both ephemeral and persistent organization runners can use this group.
+Repository-scoped runners must exit before the controller can remove them.
+If the 15-minute drain runs out of time, it keeps the stop request and
+leaves unfinished runners in place. Retry Stop after resolving the reported
+failure.
 
 Before each start, if the farm uses the built-in runner image
 (`IMAGE_SOURCE` is not `remote`) and `ci-runner-farm-runner:latest` is

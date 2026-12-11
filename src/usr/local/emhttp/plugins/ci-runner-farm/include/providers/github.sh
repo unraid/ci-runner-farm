@@ -812,6 +812,153 @@ github_registration_token() {
     | sed 's/.*"\([^"]*\)"$/\1/'
 }
 
+# A successful, complete name-filtered inventory distinguishes absence from a
+# permission error. Do not treat a failed request as an unregistered runner.
+github_drain_registration() {
+  local base="$1" name="$2"
+  GH_API_NO_CACHE=1 gh_api GET "${base}/actions/runners?per_page=100&name=$(urlencode "$name")" |
+    php -r '
+      $data = json_decode(stream_get_contents(STDIN), true);
+      $rows = $data["runners"] ?? null;
+      if (!is_array($rows) || ($data["total_count"] ?? null) !== count($rows)) exit(1);
+      $matches = array_values(array_filter($rows, fn($row) => ($row["name"] ?? null) === $argv[1]));
+      if (count($matches) === 0) { echo "absent"; exit(0); }
+      if (count($matches) !== 1) exit(1);
+      $row = $matches[0];
+      if (!is_int($row["id"] ?? null) || $row["id"] <= 0 || !is_bool($row["busy"] ?? null)) exit(1);
+      printf("%d %s", $row["id"], $row["busy"] ? "busy" : "idle");
+    ' -- "$name"
+}
+
+github_drain_group_access_closed() {
+  local group="$1"
+  GH_API_NO_CACHE=1 gh_api GET "$group" | php -r '
+    $group = json_decode(stream_get_contents(STDIN), true);
+    exit(($group["id"] ?? null) === (int) $argv[1]
+      && ($group["default"] ?? null) === false && ($group["inherited"] ?? null) === false
+      && ($group["visibility"] ?? null) === "selected"
+      && ($group["allows_public_repositories"] ?? null) === false ? 0 : 1);
+  ' -- "${group##*/}" || return 1
+  GH_API_NO_CACHE=1 gh_api GET "$group/repositories?per_page=1" | php -r '
+    $access = json_decode(stream_get_contents(STDIN), true);
+    exit(($access["total_count"] ?? null) === 0 && ($access["repositories"] ?? null) === [] ? 0 : 1);
+  '
+}
+
+# Return 0 for a verified member, 1 for a verified non-member, 2 for unknown.
+github_drain_group_member() {
+  local group="$1" runner_id="$2" name="$3" page response result count found
+  for ((page=1; page<=GITHUB_LIST_PAGE_LIMIT; page++)); do
+    response="$(GH_API_NO_CACHE=1 gh_api GET "$group/runners?per_page=100&page=$page")" || return 2
+    result="$(printf '%s\n' "$response" | php -r '
+      $data = json_decode(stream_get_contents(STDIN), true);
+      $rows = $data["runners"] ?? null;
+      $total = $data["total_count"] ?? null;
+      if (!is_array($rows) || !is_int($total) || $total < 0) exit(1);
+      $found = false;
+      foreach ($rows as $row) {
+        if (($row["id"] ?? null) !== (int) $argv[1]) continue;
+        if (($row["name"] ?? null) !== $argv[2]) exit(1);
+        $found = true;
+      }
+      printf("%d %s", $total, $found ? "found" : "missing");
+    ' -- "$runner_id" "$name")" || return 2
+    read -r count found <<< "$result"
+    [ "$found" != found ] || return 0
+    [ "$count" -gt "$((page * 100))" ] || return 1
+  done
+  return 2
+}
+
+# Only read routing identity from the immutable container. Token values must
+# stay out of logs and argument lists.
+github_drain_runner_base() {
+  local id="$1" entry scope="" owner="" repo="" environment
+  environment="$(timeout 10 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id")" || return 1
+  while IFS= read -r entry; do
+    case "$entry" in
+      RUNNER_SCOPE=*) scope="${entry#*=}" ;;
+      ORG_NAME=*) owner="${entry#*=}" ;;
+      REPO_URL=https://github.com/*) repo="${entry#REPO_URL=https://github.com/}" ;;
+    esac
+  done <<< "$environment"
+  case "$scope" in
+    org)
+      [[ "$owner" =~ ^[a-zA-Z0-9-]+$ ]] && [ "$owner" = "$GH_OWNER" ] && [ "$GH_SCOPE" = org ] || return 1
+      printf '/orgs/%s\n' "$owner"
+      ;;
+    repo)
+      [[ "$repo" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]] && [ "$GH_SCOPE" = repo ] || return 1
+      printf '/repos/%s\n' "$repo"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Run under the fleet lock after replacement workers have stopped. Preserve
+# live and uncertain owners. A stopped container retains the exact name
+# until we have verified the removal of its registration.
+github_drain_runner() {
+  local slot="$1" snapshot id provider parent base name state registration runner_id busy group membership
+  local state_format='{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}'
+  snapshot="$(managed_runner_snapshot "$slot")" || return 1
+  IFS='|' read -r id provider _ <<< "$snapshot"
+  [ "$provider" = github ] || { err "unsupported provider in controller drain for $slot"; return 1; }
+  parent="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}' "$id")" || return 1
+  [ -n "$parent" ] && [ "net.unraid.plugin.workload.parent=$parent" = "${CRF_CONTAINER_PARENT_LABEL:-}" ] \
+    || { err "cannot verify controller ownership for $slot"; return 1; }
+  base="$(github_drain_runner_base "$id")" || { err "cannot verify registration scope for $slot"; return 1; }
+  name="$(timeout 10 docker inspect --format "{{index .Config.Labels \"$GITHUB_RUNNER_NAME_LABEL\"}}" "$id")" || return 1
+  github_registration_of_slot "$slot" "$name" || { err "cannot verify runner identity for $slot"; return 1; }
+  state="$(timeout 10 docker inspect --format "$state_format" "$id")" || return 1
+  registration="$(github_drain_registration "$base" "$name")" \
+    || { err "cannot verify GitHub registration for $slot"; return 1; }
+  if [ "$state" != 'exited|false|false|false|0' ]; then
+    [[ "$state" =~ ^running\|true\|false\|false\|[1-9][0-9]*$ ]] || return 75
+    [ "$registration" != absent ] || return 75
+    if [[ "$base" != /orgs/* || ! "${RUNNER_DRAIN_GROUP_ID:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
+      log "waiting for $slot to exit; withdrawing a live runner requires an organization drain group"
+      return 75
+    fi
+    read -r runner_id busy <<< "$registration"
+    group="$base/actions/runner-groups/$RUNNER_DRAIN_GROUP_ID"
+    github_drain_group_access_closed "$group" \
+      || { err "GitHub drain group must be a private organization group with no repository access"; return 1; }
+    membership=0
+    github_drain_group_member "$group" "$runner_id" "$name" || membership=$?
+    case "$membership" in
+      0) ;;
+      1)
+        GH_API_NO_CACHE=1 gh_api PUT "$group/runners/$runner_id" >/dev/null || return 1
+        log "withdrew $slot from GitHub job routing; waiting for active work to finish"
+        return 75
+        ;;
+      *) return 1 ;;
+    esac
+    [ "$(github_drain_registration "$base" "$name")" = "$runner_id idle" ] || return 75
+    if ! timeout 10 docker top "$id" -eo pid,comm | awk '
+      NR==1 { if ($1 != "PID" || $2 != "COMMAND") bad=1; next }
+      NF < 2 || $1 !~ /^[0-9]+$/ { bad=1; next }
+      $2 == "Runner.Listener" { listeners++ }
+      $2 == "Runner.Worker" { workers++ }
+      END { exit(bad || listeners != 1 || workers != 0) }
+    '; then
+      return 75
+    fi
+    provider_stop_owned_runner "$slot" "$id" github || return 1
+    [ "$(timeout 10 docker inspect --format "$state_format" "$id")" = 'exited|false|false|false|0' ] || return 1
+  fi
+
+  registration="$(github_drain_registration "$base" "$name")" || return 1
+  if [ "$registration" != absent ]; then
+    read -r runner_id busy <<< "$registration"
+    [ "$busy" = idle ] || return 75
+    GH_API_NO_CACHE=1 gh_api DELETE "$base/actions/runners/$runner_id" >/dev/null || return 1
+    [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
+  fi
+  remove_runner "$slot" true "$id" github
+}
+
 # Prove that the long-lived PAT can mint a token for the replacement target
 # without retaining that short-lived token in Docker argv. A recycle can spend
 # many hours draining an old GitLab manager, so the real registration token is

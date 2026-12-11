@@ -17,6 +17,7 @@ on:
       - go.mod
       - go.sum
       - tests/controller-entrypoint.sh
+      - tests/github-drain.sh
       - .github/workflows/controller-image.yml
   push:
     branches:
@@ -48,7 +49,9 @@ jobs:
           persist-credentials: false
 
       - name: Test the controller entrypoint
-        run: bash tests/controller-entrypoint.sh
+        run: |
+          bash tests/controller-entrypoint.sh
+          bash tests/github-drain.sh
 
       - name: Build
         run: |

@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+export CRF_SOURCE_ONLY=1 CRF_CFGDIR="$work/config" CRF_RUNDIR="$work/run"
+mkdir -p "$CRF_CFGDIR" "$CRF_RUNDIR" "$work/bin"
+# shellcheck source=/dev/null
+source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
+
+export TEST_ROOT="$work" PATH="$work/bin:$PATH"
+export TEST_SLOT=ci-runner-1 TEST_RUNNER=example-ci-runner-1-raabbcc
+export TEST_CONTAINER=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+export CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller
+export GH_SCOPE=org GH_OWNER=example-org RUNNER_DRAIN_GROUP_ID=23
+
+cat >"$work/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = top ]; then
+  test "$2" = "$TEST_CONTAINER"
+  printf 'PID COMMAND\n11 Runner.Listener\n'
+  if [ -e "$TEST_ROOT/worker" ]; then printf '12 Runner.Worker\n'; fi
+  exit 0
+fi
+test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
+case "$3" in
+  *workload.parent*) printf '%s\n' "ci-runner-farm/controller" ;;
+  *runner-name*) printf '%s\n' "$TEST_RUNNER" ;;
+  *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
+  *".State.Status"*)
+    if [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
+    else echo 'running|true|false|false|11'; fi ;;
+  *) exit 1 ;;
+esac
+DOCKER
+chmod +x "$work/bin/docker"
+
+host() { printf 'example\n'; }
+managed_runner_snapshot() {
+  [ "$1" = "$TEST_SLOT" ] || return 1
+  printf '%s|github|runner|1|abc\n' "$TEST_CONTAINER"
+}
+provider_stop_owned_runner() {
+  [ "$*" = "$TEST_SLOT $TEST_CONTAINER github" ] || return 1
+  echo stop >>"$work/docker.log"
+  touch "$work/exited"
+}
+remove_runner() {
+  [ "$*" = "$TEST_SLOT true $TEST_CONTAINER github" ] || return 1
+  [ -e "$work/exited" ] && [ -e "$work/absent" ] || return 1
+  echo remove >>"$work/docker.log"
+}
+
+gh_api() {
+  [ "${GH_API_NO_CACHE:-}" = 1 ] || return 1
+  printf '%s %s\n' "$1" "$2" >>"$work/api.log"
+  case "$1 $2" in
+    GET\ */actions/runners\?per_page=100\&name=*)
+      [ ! -e "$work/unknown" ] || return 1
+      if [ -e "$work/absent" ]; then
+        printf '{"total_count":0,"runners":[]}\n'
+      else
+        printf '{"total_count":1,"runners":[{"id":45,"name":"%s","busy":%s}]}\n' \
+          "$TEST_RUNNER" "$(cat "$work/busy")"
+      fi ;;
+    "GET /orgs/example-org/actions/runner-groups/23")
+      echo '{"id":23,"default":false,"inherited":false,"visibility":"selected","allows_public_repositories":false}' ;;
+    "GET /orgs/example-org/actions/runner-groups/23/repositories?per_page=1")
+      if [ -e "$work/public" ]; then echo '{"total_count":1,"repositories":[{"id":52}]}'
+      else echo '{"total_count":0,"repositories":[]}'; fi ;;
+    "GET /orgs/example-org/actions/runner-groups/23/runners?per_page=100&page=1")
+      if [ -e "$work/moved" ]; then
+        printf '{"total_count":1,"runners":[{"id":45,"name":"%s"}]}\n' "$TEST_RUNNER"
+      else echo '{"total_count":0,"runners":[]}'; fi ;;
+    "PUT /orgs/example-org/actions/runner-groups/23/runners/45") touch "$work/moved" ;;
+    DELETE\ */actions/runners/45)
+      test -e "$work/exited"
+      [ ! -e "$work/delete-fails" ] || return 1
+      touch "$work/absent" ;;
+    *) return 1 ;;
+  esac
+}
+
+expect() {
+  local actual=0
+  github_drain_runner "$TEST_SLOT" || actual=$?
+  [ "$actual" = "$1" ] || { echo "expected drain status $1, got $actual" >&2; exit 1; }
+}
+
+# Move this exact persistent registration once. Allow the job to finish,
+# including when the local worker still exists after GitHub reports idle.
+echo true >"$work/busy"
+expect 75
+test -e "$work/moved"
+expect 75
+echo false >"$work/busy"
+touch "$work/worker"
+expect 75
+test ! -e "$work/docker.log"
+rm "$work/worker"
+touch "$work/delete-fails"
+expect 1
+test "$(cat "$work/docker.log")" = stop
+rm "$work/delete-fails"
+expect 0
+test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
+test "$(grep -c '^PUT ' "$work/api.log")" = 1
+
+# An ephemeral runner that exited and deregistered by itself needs no group.
+rm "$work/docker.log" "$work/api.log" "$work/moved"
+RUNNER_DRAIN_GROUP_ID=""
+expect 0
+test "$(cat "$work/docker.log")" = remove
+test "$(grep -c 'runner-groups\|^DELETE' "$work/api.log" || true)" = 0
+
+# A live repository runner without group routing, an uncertain lookup and a
+# group with repository access all retain the runner.
+rm "$work/docker.log" "$work/exited" "$work/absent"
+export TEST_SCOPE=repo
+GH_SCOPE=repo
+expect 75
+unset TEST_SCOPE
+GH_SCOPE=org
+RUNNER_DRAIN_GROUP_ID=23
+touch "$work/unknown"
+expect 1
+rm "$work/unknown"
+touch "$work/public"
+expect 1
+test ! -e "$work/moved"
+test ! -e "$work/docker.log"
+echo 'github drain: ok'
