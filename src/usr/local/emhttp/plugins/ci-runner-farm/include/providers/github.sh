@@ -825,7 +825,8 @@ github_drain_registration() {
       if (count($matches) === 0) { echo "absent"; exit(0); }
       if (count($matches) !== 1) exit(1);
       $row = $matches[0];
-      if (!is_int($row["id"] ?? null) || $row["id"] <= 0 || !is_bool($row["busy"] ?? null)) exit(1);
+      if (!is_int($row["id"] ?? null) || $row["id"] <= 0 || !is_bool($row["busy"] ?? null)
+          || !in_array($row["status"] ?? null, ["online", "offline"], true)) exit(1);
       printf("%d %s", $row["id"], $row["busy"] ? "busy" : "idle");
     ' -- "$name"
 }
@@ -899,7 +900,7 @@ github_drain_runner_base() {
 # live and uncertain owners. A stopped container retains the exact name
 # until we have verified the removal of its registration.
 github_drain_runner() {
-  local slot="$1" snapshot id provider parent base name state registration runner_id busy group membership
+  local slot="$1" snapshot id provider parent base name state registration runner_id busy group membership retired_id
   local state_format='{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}'
   snapshot="$(managed_runner_snapshot "$slot")" || return 1
   IFS='|' read -r id provider _ <<< "$snapshot"
@@ -913,6 +914,7 @@ github_drain_runner() {
   state="$(timeout 10 docker inspect --format "$state_format" "$id")" || return 1
   registration="$(github_drain_registration "$base" "$name")" \
     || { err "cannot verify GitHub registration for $slot"; return 1; }
+  runner_id="${registration%% *}"
   if [ "$state" != 'exited|false|false|false|0' ]; then
     [[ "$state" =~ ^running\|true\|false\|false\|[1-9][0-9]*$ ]] || return 75
     [ "$registration" != absent ] || return 75
@@ -920,7 +922,6 @@ github_drain_runner() {
       log "waiting for $slot to exit; withdrawing a live runner requires an organization drain group"
       return 75
     fi
-    read -r runner_id busy <<< "$registration"
     group="$base/actions/runner-groups/$RUNNER_DRAIN_GROUP_ID"
     github_drain_group_access_closed "$group" \
       || { err "GitHub drain group must be a private organization group with no repository access"; return 1; }
@@ -951,7 +952,8 @@ github_drain_runner() {
 
   registration="$(github_drain_registration "$base" "$name")" || return 1
   if [ "$registration" != absent ]; then
-    read -r runner_id busy <<< "$registration"
+    read -r retired_id busy <<< "$registration"
+    [ "$retired_id" = "$runner_id" ] || { err "GitHub registration changed for $slot"; return 1; }
     [ "$busy" = idle ] || return 75
     GH_API_NO_CACHE=1 gh_api DELETE "$base/actions/runners/$runner_id" >/dev/null || return 1
     [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1

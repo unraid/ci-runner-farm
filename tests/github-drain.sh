@@ -62,7 +62,7 @@ gh_api() {
       if [ -e "$work/absent" ]; then
         printf '{"total_count":0,"runners":[]}\n'
       else
-        printf '{"total_count":1,"runners":[{"id":45,"name":"%s","busy":%s}]}\n' \
+        printf '{"total_count":1,"runners":[{"id":45,"name":"%s","status":"online","busy":%s}]}\n' \
           "$TEST_RUNNER" "$(cat "$work/busy")"
       fi ;;
     "GET /orgs/example-org/actions/runner-groups/23")
