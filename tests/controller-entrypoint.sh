@@ -142,7 +142,7 @@ for outcome in stopped failed; do
 done
 
 # Malformed receipts cannot settle a request that Core still sees as pending.
-for fixture in truncated extra-newline symlink; do
+for fixture in truncated extra-newline symlink symlink-to-directory; do
   reset
   config 'CI_PROVIDER="github"'
   mkdir "$work/control"
@@ -153,6 +153,10 @@ for fixture in truncated extra-newline symlink; do
     symlink)
       printf '%s stopped\n' "$request_id" >"$work/linked-stop-result"
       ln -s "$work/linked-stop-result" "$work/control/stop-result"
+      ;;
+    symlink-to-directory)
+      mkdir -p "$work/linked-stop-directory"
+      ln -s "$work/linked-stop-directory" "$work/control/stop-result"
       ;;
   esac
   launch
@@ -167,6 +171,16 @@ for fixture in truncated extra-newline symlink; do
   fi
   terminate
 done
+
+reset
+config 'CI_PROVIDER="github"'
+mkdir -p "$work/control/stop-result"
+printf 'stop %s\n' "$request_id" >"$work/control/request"
+launch
+wait_for "$work/control/state" "failed:cannot publish runner drain result for $request_id"
+[ -z "$(find "$work/control/stop-result" -mindepth 1 -print -quit)" ] || fail "moved the receipt inside a directory"
+[ "$(count stop-drained)" = 1 ] || fail "replayed an unpublished result without a retry"
+terminate
 
 # 2.
 reset

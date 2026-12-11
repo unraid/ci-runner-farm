@@ -167,7 +167,11 @@ engine() {
 
 stop_result() {
   local tmp="$CRF_CONTROL_DIR/.stop-result.$$"
-  printf '%s %s\n' "$1" "$2" >"$tmp" && mv -f -- "$tmp" "$CRF_CONTROL_DIR/stop-result"
+  if printf '%s %s\n' "$1" "$2" >"$tmp" && mv -fT -- "$tmp" "$CRF_CONTROL_DIR/stop-result"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
 }
 
 # A named request keeps its result across controller replacement. Only a
@@ -220,8 +224,11 @@ complete_stop() {
     done
   fi
   clear_drain_token || outcome="failed"
-  report_stop_state "$outcome"
-  stop_result "$id" "$outcome"
+  if stop_result "$id" "$outcome"; then
+    report_stop_state "$outcome"
+  else
+    state "failed:cannot publish runner drain result for $id"
+  fi
 }
 
 # The engine closes local admission and removes only runners that have
