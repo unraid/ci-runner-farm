@@ -13,6 +13,7 @@ export TEST_ROOT="$work" PATH="$work/bin:$PATH"
 export TEST_SLOT=ci-runner-1 TEST_RUNNER=example-ci-runner-1-raabbcc
 export TEST_CONTAINER=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 export TEST_CONTROLLER=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+export TEST_MIRROR=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 export CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller
 export GH_SCOPE=org GH_OWNER=example-org RUNNER_DRAIN_GROUP_ID=23
 
@@ -49,15 +50,26 @@ if [ "$1" = inspect ] && [ "$4" = "$TEST_CONTROLLER" ]; then
   esac
   exit 0
 fi
-test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
-case "$3" in
-  *workload.parent*)
-    printf '%s\n' "ci-runner-farm/controller"
-    if [[ "$3" = *Mounts* ]]; then
+if [ "$1" = inspect ] && { [ "$4" = ci-runner-mirror ] || [ "$4" = "$TEST_MIRROR" ]; }; then
+  case "$3" in
+    *cache-root*)
       root="$TEST_ROOT"
       if [ -e "$TEST_ROOT/moved-cache" ]; then root="$root/previous-cache"; fi
-      printf '%s/docker/%s\n' "$root" "$TEST_SLOT"
-    fi ;;
+      printf 'ci-runner-farm/controller|%s\n' "$root" ;;
+    *resource*) echo true ;;
+    *role*) echo mirror ;;
+    *Id*) echo "$TEST_MIRROR" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
+case "$3" in
+  *cache-root*)
+    root="$TEST_ROOT"
+    if [ -e "$TEST_ROOT/moved-cache" ]; then root="$root/previous-cache"; fi
+    printf 'ci-runner-farm/controller|%s\n' "$root" ;;
+  *workload.parent*) printf '%s\n' "ci-runner-farm/controller" ;;
   *runner-name*) printf '%s\n' "$TEST_RUNNER" ;;
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
   *".State.Status"*)
@@ -140,6 +152,20 @@ if runner_starts_allowed; then
 fi
 rm "$CRF_CONTROL_DIR/request"
 runner_starts_allowed
+# These fixtures are called by the sourced runner engine.
+# shellcheck disable=SC2034,SC2329
+(
+  crf_storage_start_admit() { return 0; }
+  clear_dangling_endpoint() { printf 'stop %032d\n' 1 >"$CRF_CONTROL_DIR/request"; }
+  docker() { touch "$work/admitted"; }
+  ARGS=(example-image)
+  if run_owned_github_container 1; then
+    echo 'admitted a runner when Stop arrived during endpoint preparation' >&2
+    exit 1
+  fi
+  test ! -e "$work/admitted"
+)
+rm "$CRF_CONTROL_DIR/request"
 unset CRF_CONTROL_DIR
 
 # A route that can still receive repository jobs cannot qualify before Start.
@@ -154,11 +180,33 @@ rm "$work/public"
 # Existing runners may only be adopted through the same Core cache binding.
 export CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work"
 controller_verify_runner_storage "$TEST_SLOT"
+test "$(mirror_resolve_owned_id)" = "$TEST_MIRROR"
 touch "$work/moved-cache"
 if controller_verify_runner_storage "$TEST_SLOT"; then
   echo 'reused a runner from an earlier cache binding' >&2
   exit 1
 fi
+if mirror_resolve_owned_id; then
+  echo 'reused an image cache mirror from an earlier binding' >&2
+  exit 1
+fi
+# The cleanup path calls the fixtures indirectly.
+# shellcheck disable=SC2329
+(
+  docker() {
+    case "$1" in
+      ps) echo ci-runner-validate-111111111111 ;;
+      rm) touch "$work/validation-removed" ;;
+      *) command docker "$@" ;;
+    esac
+  }
+  owned_container_snapshot() { printf '%s|github|validate|99|abc\n' "$TEST_CONTAINER"; }
+  if cleanup_orphan_github_validations; then
+    echo 'removed a validation container from an earlier binding' >&2
+    exit 1
+  fi
+  test ! -e "$work/validation-removed"
+)
 rm "$work/moved-cache"
 unset CRF_BOUND_CACHE_ROOT
 

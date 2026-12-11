@@ -75,7 +75,7 @@ CPU_PINNING="false"                   # true => GitHub runners with a whole-numb
                                       # size, so tools see the right CPU count; the --cpus cap and accounting stay.
 CPU_PINNING_WHOLE_CORES="false"       # true => with CPU_PINNING, a cpuset is every SMT thread of N whole cores, not N threads
 RUNNER_MEMORY="16g"                   # per-runner memory cap (kept: memory isn't time-shared like CPU)
-CACHE_ROOT="${CRF_BOUND_CACHE_ROOT:-/mnt/cache/github-runner}" # must be a dedicated pool folder (see crf_safe_cache_root)
+CACHE_ROOT="/mnt/cache/github-runner" # must be a dedicated SUBDIR under a pool/disk, never a bare mount root (see crf_safe_cache_root)
 WORK_TMPFS_SIZE="8g"                  # empty => bind workdir to pool instead of RAM
 USER_SHARE_MOUNTS=""                  # optional user-share bind mounts exposed to jobs: host-path:container-path:ro|rw
 IMAGE_SOURCE="builtin"                # builtin = run the locally-built image; remote = pull IMAGE from a registry
@@ -254,6 +254,10 @@ load_cfg() {
 }
 
 load_cfg
+if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ ! -e "$CFG" ]; then
+  # Stop on an unconfigured controller can only inspect Core's mounted pool.
+  CACHE_ROOT="$CRF_BOUND_CACHE_ROOT"
+fi
 [ "$CI_PROVIDER" = "gitlab" ] || CI_PROVIDER="github"
 
 # Opt-in only: custom images and other lifetime variants keep their old storage.
@@ -367,10 +371,7 @@ crf_storage_start_admit() {
 # A removed allocator's saved state is not proof of unused host capacity.
 # Migration belongs to deployment; runner starts never delete or reinterpret it.
 runner_starts_allowed() {
-  if [ -n "${CRF_CONTROL_DIR:-}" ] && { [ -e "$CRF_CONTROL_DIR/request" ] || [ -L "$CRF_CONTROL_DIR/request" ]; }; then
-    err "A controller Stop request is active; new runner starts are paused."
-    return 1
-  fi
+  controller_admission_open || return 1
   controller_cache_binding_matches || return 1
   crf_storage_start_settings_valid || return 1
   crf_podman_pool_settings_valid || return 1
@@ -391,6 +392,13 @@ runner_starts_allowed() {
   }
 }
 
+controller_admission_open() {
+  if [ -n "${CRF_CONTROL_DIR:-}" ] && { [ -e "$CRF_CONTROL_DIR/request" ] || [ -L "$CRF_CONTROL_DIR/request" ]; }; then
+    err "A controller Stop request is active; new runner starts are paused."
+    return 1
+  fi
+}
+
 controller_cache_binding_matches() {
   if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CACHE_ROOT" != "$CRF_BOUND_CACHE_ROOT" ]; then
     err "Restore the Core cache binding before starting or draining this farm."
@@ -400,31 +408,29 @@ controller_cache_binding_matches() {
 
 controller_verify_runner_storage() {
   [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] || return 0
-  local names="$1" slot snapshot id info parent source
-  local format='{{index .Config.Labels "net.unraid.plugin.workload.parent"}}{{range .Mounts}}{{if eq .Type "bind"}}{{if or (eq .Destination "/_work") (eq .Destination "/var/lib/docker") (eq .Destination "/var/lib/containers/storage") (eq .Destination "/home/runner/.local/share/containers/storage")}}{{printf "\n%s" .Source}}{{end}}{{end}}{{end}}'
+  local names="$1" slot snapshot id
   for slot in $names; do
     snapshot="$(managed_runner_snapshot "$slot")" || return 1
     id="${snapshot%%|*}"
-    info="$(timeout 10 docker inspect -f "$format" "$id")" || return 1
-    parent="${info%%$'\n'*}"
-    if [ "net.unraid.plugin.workload.parent=$parent" != "${CRF_CONTAINER_PARENT_LABEL:-}" ]; then
-      err "Runner $slot belongs to an earlier installation. Stop the legacy farm before starting on Unraid 8."
-      return 1
-    fi
-    if [[ "$info" = *$'\n'* ]]; then
-      while IFS= read -r source; do
-        case "$source" in
-          "$CACHE_ROOT/docker/$slot"|"$CACHE_ROOT/work/$slot"|"$CACHE_ROOT/work/$slot/"*) ;;
-          *) err "Runner $slot uses a different cache folder. Restore the Core cache binding."; return 1 ;;
-        esac
-      done <<< "${info#*$'\n'}"
-    fi
+    controller_verify_cache_owner "$id" "$slot" || return 1
   done
+}
+
+controller_verify_cache_owner() {
+  [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] || return 0
+  local owner parent="${CRF_CONTAINER_PARENT_LABEL:-}"
+  [ -n "$parent" ] || return 1
+  owner="$(timeout 10 docker inspect -f '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}|{{index .Config.Labels "net.unraid.ci-runner-farm.cache-root"}}' "$1")" || return 1
+  if [ "$owner" != "${parent#*=}|$CRF_BOUND_CACHE_ROOT" ]; then
+    err "Cannot verify $2 against the current Core cache binding. Restore the previous binding or retire the earlier farm."
+    return 1
+  fi
 }
 
 start_owned_container() {
   runner_starts_allowed || return 1
   crf_storage_start_admit "$1" || return 1
+  controller_admission_open || return 1
   docker start "$2"
 }
 
@@ -432,6 +438,7 @@ run_owned_github_container() {
   runner_starts_allowed || return 1
   crf_storage_start_admit "${NAME_PREFIX}-$1" || return 1
   clear_dangling_endpoint "${NAME_PREFIX}-$1" || return 1
+  controller_admission_open || return 1
   docker run "${ARGS[@]}"
 }
 
@@ -601,6 +608,7 @@ owned_container_snapshot() {
     runner::) provider=github; role=runner ;;
     *) err "refusing $name: provider/role ownership labels do not match a $contract container"; return 1 ;;
   esac
+  controller_verify_cache_owner "$id" "$name" || return 1
   printf '%s|%s|%s|%s|%s\n' "$id" "$provider" "$role" "$index" "$confgen"
 }
 
@@ -2538,6 +2546,7 @@ mirror_owned_id() {
 mirror_resolve_owned_id() {
   local id
   id="$(docker inspect -f '{{.Id}}' "$MIRROR_NAME" 2>/dev/null)" || return 1
+  controller_verify_cache_owner "$id" "$MIRROR_NAME" || return 1
   mirror_owned_id "$id" || {
     err "refusing fixed-name collision: $MIRROR_NAME is not owned by CI Runner Farm"
     return 1
@@ -3691,6 +3700,7 @@ cleanup_orphan_github_validations() {
     snapshot="$(owned_container_snapshot "$c" 99 github-validate)" \
       || { failed=1; continue; }
     IFS='|' read -r id provider role index gen <<< "$snapshot"
+    controller_verify_cache_owner "$id" "$c" || { failed=1; continue; }
     work_bind="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/_work"}}{{println .Source}}{{end}}{{end}}' "$id")" || work_bind=""
     log "removing orphaned GitHub validation container $c"
     if docker rm -f "$id" >/dev/null 2>&1; then

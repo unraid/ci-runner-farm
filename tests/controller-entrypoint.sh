@@ -372,12 +372,14 @@ done
 
 # 8.
 printf '#!/bin/sh\nprintf "%%s\\n" "$*"\n' >"$work/real-docker"; chmod +x "$work/real-docker"
-w() { CRF_REAL_DOCKER="$work/real-docker" CRF_CONTAINER_PARENT_LABEL="${WL-net.unraid.plugin.workload.parent=p/w}" sh controller/docker-wrapper.sh "$@"; }
-[ "$(w run -d img)" = "run --label net.unraid.plugin.workload.parent=p/w -d img" ] || fail "run not labelled: $(w run -d img)"
-[ "$(w container create img)" = "container create --label net.unraid.plugin.workload.parent=p/w img" ] || fail "container create not labelled"
+w() { CRF_REAL_DOCKER="$work/real-docker" CRF_CONTAINER_PARENT_LABEL="${WL-net.unraid.plugin.workload.parent=p/w}" CRF_BOUND_CACHE_ROOT="${WR-$work/cache}" sh controller/docker-wrapper.sh "$@"; }
+labels="--label net.unraid.plugin.workload.parent=p/w --label net.unraid.ci-runner-farm.cache-root=$work/cache"
+[ "$(w run -d img)" = "run $labels -d img" ] || fail "run not labelled: $(w run -d img)"
+[ "$(w container create img)" = "container create $labels img" ] || fail "container create not labelled"
 [ "$(w ps -a)" = "ps -a" ] || fail "ps changed"
 [ "$(w --config /x pull img)" = "--config /x pull img" ] || fail "global options changed"
 [ "$(w network create net)" = "network create net" ] || fail "network create changed"
 if WL="" w run img 2>/dev/null; then fail "unlabelled run allowed"; fi
+if WR="" w run img 2>/dev/null; then fail "run allowed without a Core cache root"; fi
 [ "$(WL="" w ps)" = "ps" ] || fail "ps without a label changed"
 echo "controller entrypoint: ok"

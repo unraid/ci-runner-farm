@@ -1254,6 +1254,7 @@ gitlab_cleanup_orphan_sidecars() {
         || { err "could not resolve orphaned sidecar identity for $side"; failed=1; continue; }
       gitlab_sidecar_owned "$side_id" \
         || { err "refusing orphan cleanup after sidecar ownership changed: $side"; failed=1; continue; }
+      controller_verify_cache_owner "$side_id" "$side" || { failed=1; continue; }
       if docker ps --format '{{.Names}}' | grep -qx "$side"; then
         if ! workloads="$(gitlab_running_executor_containers "$slot")"; then
           err "refusing to remove orphaned sidecar $side because its executor workload cannot be enumerated"
