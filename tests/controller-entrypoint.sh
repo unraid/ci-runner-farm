@@ -190,6 +190,7 @@ launch
 wait_for "$work/control/state" stopped
 wait_count stop-drained 1
 wait_for "$work/control/stop-result" "stop stopped"
+wait_for "$work/drain-env" "$(printf '%s\n' "$work/config" "$work/run/drain-github-token")"
 [ "$(count start)" = 0 ] || fail "started while a stop was requested"
 terminate
 

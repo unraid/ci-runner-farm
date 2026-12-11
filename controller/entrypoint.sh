@@ -147,13 +147,12 @@ engine() {
   ( while :; do heartbeat; sleep "$POLL_SECONDS"; done ) &
   HEARTBEAT_PID=$!
   if [ "$1" = stop-drained ]; then
-    local drain_config="${CRF_CONTROL_DIR%/*}/drain-config"
+    local drain_config="${CRF_CONTROL_DIR%/*}/drain-config" config="$CRF_CFGDIR"
     if [ -f "$drain_config/ci-runner-farm.cfg" ]; then
-      CRF_CFGDIR="$drain_config" CRF_GITHUB_APP_TOKEN_FILE="$DRAIN_TOKEN_FILE" \
-        timeout --kill-after=10 "$2" "$ENGINE" "$1" &
-    else
-      timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+      config="$drain_config"
     fi
+    CRF_CFGDIR="$config" CRF_GITHUB_APP_TOKEN_FILE="$DRAIN_TOKEN_FILE" \
+      timeout --kill-after=10 "$2" "$ENGINE" "$1" &
   else
     "$ENGINE" "$@" &
   fi

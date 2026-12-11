@@ -80,6 +80,9 @@ crf_docker_storage_references() {
   if [ -e "$work/referenced" ]; then
     printf 'consumer|%s/docker/%s\n' "$(realpath "$work")" "$TEST_SLOT"
   fi
+  if [ -e "$work/trash-referenced" ]; then
+    printf 'consumer|%s/work/.trash/retired/podman-root\n' "$(realpath "$work")"
+  fi
 }
 github_purge_runner_storage() {
   [ "$1" = "$TEST_SLOT" ] && [ -e "$work/removed" ] || return 1
@@ -176,6 +179,16 @@ github_drain_recover
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
 test ! -e "$work/.controller/drain/$TEST_CONTAINER"
 test "$(grep -c '^PUT ' "$work/api.log")" = 1
+
+# A later trash sweep can remove a retired tree behind the controller's own
+# cache bind, but must preserve it while another container references it.
+mkdir -p "$work/work/.trash/retired/podman-root"
+touch "$work/trash-referenced"
+github_work_trash_sweep
+test -d "$work/work/.trash/retired/podman-root"
+rm "$work/trash-referenced"
+github_work_trash_sweep
+test ! -e "$work/work/.trash/retired"
 
 # The same immutable owner can outlive the controller that created it.
 rm "$work/docker.log" "$work/removed"

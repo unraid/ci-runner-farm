@@ -1349,8 +1349,9 @@ github_pooled_slot_unreferenced() {
   done <<< "$references"
 }
 
-# Delete workspaces that earlier resets moved aside. Removal never follows
-# symlinks or crosses into another filesystem.
+# Delete workspaces that earlier resets moved aside. Use the same verified
+# controller cache bind exclusion as retirement, including on later sweeps.
+# Removal never follows symlinks or crosses into another filesystem.
 github_work_trash_sweep() {
   local root trash pass entry
   root="$(crf_safe_cache_root)" || return 1
@@ -1360,7 +1361,7 @@ github_work_trash_sweep() {
     [ -n "$(find "$trash" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] || return 0
     while IFS= read -r -d '' entry; do
       if [ -e "$entry/podman-root" ] || [ -e "$entry/podman-runner" ]; then
-        github_pooled_slot_unreferenced "$entry" || continue
+        github_pooled_slot_unreferenced "$entry" "$root" || continue
       fi
       rm -rf --one-file-system -- "$entry" 2>/dev/null || true
     done < <(find "$trash" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
