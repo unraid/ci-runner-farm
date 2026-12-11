@@ -21,8 +21,17 @@ source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
   crf_safe_cache_root() { printf '%s\n' "$CACHE_ROOT"; }
   managed_names() {
     if [ -f "$TEST_ROOT/mixed" ] && [ ! -f "$TEST_ROOT/gitlab-removed" ]; then echo ci-runner-1; fi
+    if [ -f "$TEST_ROOT/github-busy" ]; then echo ci-runner-2; fi
   }
-  managed_runner_snapshot() { printf '%s|gitlab|manager|1|cfg\n' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; }
+  managed_runner_snapshot() {
+    local mock_id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    case "$1" in
+      ci-runner-1) printf '%s|gitlab|manager|1|cfg\n' "$mock_id" ;;
+      ci-runner-2) printf '%s|github|runner|2|cfg\n' "$mock_id" ;;
+      *) return 1 ;;
+    esac
+  }
+  github_drain_runner() { if [ "$1" = ci-runner-2 ]; then return 75; else return 1; fi; }
   remove_runner() {
     [ "$1" = ci-runner-1 ] && [ "$4" = gitlab ] && [ -f "$TEST_ROOT/ordinary-stop" ] || return 1
     touch "$TEST_ROOT/gitlab-removed"
@@ -43,7 +52,11 @@ source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
   lifecycle_stop() { return 0; }
   reconcile_stop() { return 0; }
   github_drain_recover() { [ ! -e "$TEST_ROOT/drain-error" ]; }
-  quiesce_gitlab_managers_for_stop() { touch "$TEST_ROOT/ordinary-stop"; }
+  quiesce_gitlab_managers_for_stop() {
+    if ! legacy_drain_pending || { [ -f "$TEST_ROOT/mixed" ] && [ ! -f "$TEST_ROOT/gitlab-removed" ]; }; then
+      touch "$TEST_ROOT/ordinary-stop"
+    fi
+  }
   gitlab_assert_no_orphan_manager_configs() { return 0; }
   gitlab_stop_cleanup() { return 0; }
   gitlab_cleanup_orphan_sidecars() { return 0; }
@@ -106,7 +119,13 @@ test ! -e "$TEST_ROOT/ordinary-stop"
   test "$rc" -eq 1
 )
 test -f "$CRF_CFGDIR/graceful-stop"
-touch "$TEST_ROOT/mixed"
+touch "$TEST_ROOT/mixed" "$TEST_ROOT/github-busy"
+rc=0
+cmd_stop drained || rc=$?
+test "$rc" -eq 75
+test -f "$TEST_ROOT/ordinary-stop"
+test ! -f "$TEST_ROOT/gitlab-removed"
+rm -- "$TEST_ROOT/github-busy"
 with_fleet_lock stop cmd_stop
 test -f "$TEST_ROOT/gitlab-removed"
 test ! -e "$CRF_CFGDIR/graceful-stop"

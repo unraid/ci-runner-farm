@@ -3322,11 +3322,11 @@ crf_fleet_lock_timing() {
 cmd_restart() { cmd_stop || return 1; reload_locked_snapshot || return 1; cmd_start; }
 
 legacy_drain_pending() {
-  [ -z "${CRF_CONTROL_DIR:-}" ] && { [ -e "$CFGDIR/graceful-stop" ] || [ -L "$CFGDIR/graceful-stop" ]; }
+  [ -z "${CRF_CONTROL_DIR:-}${CRF_BOUND_CACHE_ROOT:-}" ] && { [ -e "$CFGDIR/graceful-stop" ] || [ -L "$CFGDIR/graceful-stop" ]; }
 }
 
 legacy_drain_enabled() {
-  [ -z "${CRF_CONTROL_DIR:-}" ] && [ "$CI_PROVIDER" = github ] && [ -n "$RUNNER_DRAIN_GROUP_ID" ]
+  [ -z "${CRF_CONTROL_DIR:-}${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$CI_PROVIDER" = github ] && [ -n "$RUNNER_DRAIN_GROUP_ID" ]
 }
 
 legacy_drain_begin() {
@@ -3859,7 +3859,7 @@ cmd_stop() {
   imageupdate_stop || return 1
   lifecycle_stop || return 1
   reconcile_stop || return 1
-  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc snapshot id provider
+  local names c remaining remaining_managers stop_failed=0 drain_waiting=0 rc snapshot id provider gitlab_quiesce_pid=""
   if [ "$mode" = legacy ]; then
     quiesce_gitlab_managers_for_stop || return 1
   fi
@@ -3868,6 +3868,12 @@ cmd_stop() {
   if [ "$mode" = drained ]; then
     controller_verify_runner_storage "$names" || return 1
     github_drain_recover || { err "could not recover interrupted runner cleanup"; return 1; }
+    if legacy_drain_pending; then
+      # Send GitLab's normal graceful shutdown while GitHub runners leave
+      # routing. Neither provider waits for the other before starting.
+      quiesce_gitlab_managers_for_stop &
+      gitlab_quiesce_pid=$!
+    fi
     # No global cleanup until every runner has left routing and stopped.
     while IFS= read -r c; do
       [ -n "$c" ] || continue
@@ -3884,13 +3890,12 @@ cmd_stop() {
         *) stop_failed=1 ;;
       esac
     done <<< "$names"
+    if [ -n "$gitlab_quiesce_pid" ]; then wait "$gitlab_quiesce_pid" || stop_failed=1; fi
     [ "$stop_failed" -eq 0 ] || return 1
     [ "$drain_waiting" -eq 0 ] || return 75
     names="$(managed_names)" || return 1
     if legacy_drain_pending && [ -n "$names" ]; then
-      # A provider switch can leave GitLab managers running old jobs. Apply
-      # their normal graceful shutdown after all GitHub slots have drained.
-      quiesce_gitlab_managers_for_stop || return 1
+      # The remaining GitLab managers have completed graceful shutdown.
       while IFS= read -r c; do
         snapshot="$(managed_runner_snapshot "$c")" || return 1
         IFS='|' read -r id provider _ <<< "$snapshot"
