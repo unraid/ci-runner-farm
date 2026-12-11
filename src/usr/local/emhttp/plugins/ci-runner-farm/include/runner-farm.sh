@@ -1718,7 +1718,13 @@ lifecycle_tick_steps() {
   # per slot. A slot that fails or is not reached stays a candidate for the next
   # tick.
   for candidate in $candidates; do
-    if [ "$yield" = true ]; then lifecycle_yield || break; crf_timing_mark yield; fi
+    # A failed yield ends the tick: the lock may belong to someone else now, the
+    # settings may be unknown, or starts may be refused. The steps after this
+    # loop need the lock too, so they wait for the next tick with the rest.
+    if [ "$yield" = true ]; then
+      lifecycle_yield || return "$failed"
+      crf_timing_mark yield
+    fi
     yield=true
     lifecycle_replace "$candidate" || failed=1
     crf_timing_mark replace
