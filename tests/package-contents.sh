@@ -50,7 +50,7 @@ assert os.stat(sys.argv[1]).st_mode & 0o111, 'authentication helper must be exec
 PY
 # Read all of the output: grep -q stops at the first match, and under pipefail
 # the writer's SIGPIPE would then fail this check at random.
-go version -m "$tmp/extracted/bin/ci-runner-auth" | grep -F 'go1.26.11' >/dev/null
+go version -m "$tmp/extracted/bin/ci-runner-auth" | grep -F 'go1.26.12' >/dev/null
 
 # Execute only the generated obsolete-runtime cleanup in an isolated fixture.
 # An overlay extraction must not leave the retired allocation executable callable.
