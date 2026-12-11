@@ -173,14 +173,16 @@ stop_result() {
 # A named request keeps its result across controller replacement. Only a
 # request with no result needs recovery, and an explicit retry has a new ID.
 settled_stop() {
-  local id="$1" result
+  local id="$1" result="$CRF_CONTROL_DIR/stop-result" outcome
   [[ "$id" =~ ^[0-9a-f]{32}$ ]] || return 1
-  result="$(head -c 64 -- "$CRF_CONTROL_DIR/stop-result" 2>/dev/null)" || return 1
-  case "$result" in
-    "$id stopped") printf '%s' stopped ;;
-    "$id failed") printf '%s' failed ;;
-    *) return 1 ;;
-  esac
+  [ -f "$result" ] && [ ! -L "$result" ] || return 1
+  for outcome in stopped failed; do
+    if head -c 64 -- "$result" | cmp -s -- - <(printf '%s %s\n' "$id" "$outcome"); then
+      printf '%s' "$outcome"
+      return
+    fi
+  done
+  return 1
 }
 
 clear_drain_token() {

@@ -141,6 +141,33 @@ for outcome in stopped failed; do
   terminate
 done
 
+# Malformed receipts cannot settle a request that Core still sees as pending.
+for fixture in truncated extra-newline symlink; do
+  reset
+  config 'CI_PROVIDER="github"'
+  mkdir "$work/control"
+  printf 'stop %s\n' "$request_id" >"$work/control/request"
+  case "$fixture" in
+    truncated) printf '%s stopped' "$request_id" >"$work/control/stop-result" ;;
+    extra-newline) printf '%s stopped\n\n' "$request_id" >"$work/control/stop-result" ;;
+    symlink)
+      printf '%s stopped\n' "$request_id" >"$work/linked-stop-result"
+      ln -s "$work/linked-stop-result" "$work/control/stop-result"
+      ;;
+  esac
+  launch
+  wait_count stop-drained 1
+  printf '%s stopped\n' "$request_id" >"$work/expected-stop-result"
+  for _ in $(seq 1 100); do
+    [ ! -L "$work/control/stop-result" ] && cmp -s "$work/control/stop-result" "$work/expected-stop-result" && break
+    sleep 0.05
+  done
+  if [ -L "$work/control/stop-result" ] || ! cmp -s "$work/control/stop-result" "$work/expected-stop-result"; then
+    fail "did not replace $fixture with a complete result"
+  fi
+  terminate
+done
+
 # 2.
 reset
 config 'CI_PROVIDER="github"'
