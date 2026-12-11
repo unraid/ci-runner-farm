@@ -382,4 +382,13 @@ labels="--label net.unraid.plugin.workload.parent=p/w --label net.unraid.ci-runn
 if WL="" w run img 2>/dev/null; then fail "unlabelled run allowed"; fi
 if WR="" w run img 2>/dev/null; then fail "run allowed without a Core cache root"; fi
 [ "$(WL="" w ps)" = "ps" ] || fail "ps without a label changed"
+(
+  export CRF_CONTROL_DIR="$work/control"
+  mkdir -p "$CRF_CONTROL_DIR"
+  printf 'stop %032d\n' 1 >"$CRF_CONTROL_DIR/request"
+  if w run -d img 2>/dev/null || w container create img 2>/dev/null || w start runner 2>/dev/null || w container start runner 2>/dev/null; then
+    fail "Docker wrapper admitted a workload after Stop"
+  fi
+  [ "$(w rm runner)" = "rm runner" ] || fail "Stop prevented retirement"
+)
 echo "controller entrypoint: ok"

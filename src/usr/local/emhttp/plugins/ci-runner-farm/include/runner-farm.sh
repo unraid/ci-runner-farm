@@ -3263,6 +3263,8 @@ provision_preflight() {
 # a "try" that finds the lock busy records that it skipped.
 with_fleet_lock() {
   local mode="$1"; shift
+  local lock_conflict=1
+  [ "$mode" != drain ] || lock_conflict=75
   if [ "$mode" = try ]; then
     ( crf_fleet_lock_requested
       flock -n 8 || { crf_fleet_lock_timing busy "$1"; exit 0; }
@@ -3271,7 +3273,18 @@ with_fleet_lock() {
       crf_fleet_lock_timing "$rc" "$1"; exit "$rc" ) 8>"$RUNDIR/fleet.lock"
   else
     ( crf_fleet_lock_requested
-      flock -w 20 8 || { crf_fleet_lock_timing busy "$1"; err "fleet busy (another start/stop/scale/recycle or a daemon tick is running) — try again"; exit 1; }
+      lock_status=0
+      flock --timeout 20 --conflict-exit-code "$lock_conflict" 8 || lock_status=$?
+      if [ "$lock_status" -ne 0 ]; then
+        if [ "$lock_status" -eq "$lock_conflict" ]; then
+          crf_fleet_lock_timing busy "$1"
+          err "fleet busy (another start/stop/scale/recycle or a daemon tick is running) — try again"
+          exit "$lock_conflict"
+        fi
+        crf_fleet_lock_timing 1 "$1"
+        err "could not acquire the fleet lock (status $lock_status)"
+        exit 1
+      fi
       crf_fleet_lock_acquired
       reload_locked_snapshot || { crf_fleet_lock_timing 1 "$1"; exit 1; }; "$@"; rc=$?
       crf_fleet_lock_timing "$rc" "$1"; exit "$rc" ) 8>"$RUNDIR/fleet.lock"
@@ -3783,28 +3796,23 @@ cmd_stop() {
   if [ "$mode" = drained ]; then
     github_drain_recover || { err "runner cleanup remains unresolved"; return 1; }
   fi
-  # A manager deleted manually outside this transaction can leave the only
-  # reusable token/system-ID pair capable of exact manager-only unregister.
-  # Preserve that retry material and require the explicit break-glass action;
-  # never make an invisible remote orphan by treating an empty Docker list as a
-  # complete retirement.
-  gitlab_assert_no_orphan_manager_configs || return 1
-  # Host-socket executor jobs outlive a manager unless explicitly removed.
-  gitlab_stop_cleanup || stop_failed=1
-  # A manager can be manually removed or crash before cleanup. Remove only
-  # ownership-verified orphans; a single spoofed label must never authorize a
-  # force-removal of an unrelated fixed-name container.
-  gitlab_cleanup_orphan_sidecars || stop_failed=1
-  # Fixed-label verification is the final safety barrier for token clearing: a
-  # caller must see a non-zero status if any manager or attributed job survives
-  # and could retain credentials or continue executing after files are scrubbed.
-  if ! remaining="$(docker ps -a --filter 'label=net.unraid.ci-runner-farm.provider=gitlab' --format '{{.Names}}' 2>/dev/null)"; then
-    err "could not verify GitLab job/sidecar cleanup"
-    return 1
-  fi
-  if [ -n "$remaining" ]; then
-    err "GitLab containers remain after stop: $(printf '%s' "$remaining" | tr '\n' ' ')"
-    return 1
+  # The controller supports GitHub only. Host-package GitLab resources may be
+  # visible on this Docker daemon but belong to the host package.
+  if [ -z "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    # Check saved manager identities before touching their job containers.
+    gitlab_assert_no_orphan_manager_configs || return 1
+    gitlab_stop_cleanup || stop_failed=1
+    gitlab_cleanup_orphan_sidecars || stop_failed=1
+    # Refuse to report success while a manager or attributed job could still
+    # run or retain credentials that the caller is about to remove.
+    if ! remaining="$(docker ps -a --filter 'label=net.unraid.ci-runner-farm.provider=gitlab' --format '{{.Names}}' 2>/dev/null)"; then
+      err "could not verify GitLab job/sidecar cleanup"
+      return 1
+    fi
+    if [ -n "$remaining" ]; then
+      err "GitLab containers remain after stop: $(printf '%s' "$remaining" | tr '\n' ' ')"
+      return 1
+    fi
   fi
   # A killed Validate request can leave its detached GitHub test container after
   # the fleet itself is gone. It carries a distinct role and random name, so the
@@ -5786,7 +5794,7 @@ case "${1:-status}" in
   boot-autostart)   cmd_boot_autostart ;;
   docker-stopping)  cmd_docker_stopping ;;
   stop)         with_fleet_lock wait cmd_stop ;;
-  stop-drained) with_fleet_lock wait cmd_stop drained ;;
+  stop-drained) with_fleet_lock drain cmd_stop drained ;;
   restart)      with_fleet_lock wait cmd_restart ;;
   mirror-up)    with_fleet_lock wait cmd_mirror_up ;;
   scale)        with_fleet_lock wait cmd_scale "${2:?usage: scale <N>}" ;;

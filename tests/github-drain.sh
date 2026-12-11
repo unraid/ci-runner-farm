@@ -177,6 +177,21 @@ if github_validate_drain_route; then
 fi
 rm "$work/public"
 
+# A contended drain pass can retry. A lock error stops the transaction.
+# shellcheck disable=SC2329
+(
+  flock() {
+    test "$*" = "--timeout 20 --conflict-exit-code 75 8" || return 1
+    return "$lock_result"
+  }
+  result=0 lock_result=75
+  with_fleet_lock drain true || result=$?
+  test "$result" -eq 75
+  result=0 lock_result=71
+  with_fleet_lock drain true || result=$?
+  test "$result" -eq 1
+)
+
 # The controller's startup preflight only checks the drain group for GitHub
 # organization runners. Repository registrations can still wait for exit.
 # The fixture stops at provisioning, after the route decision.
@@ -236,6 +251,27 @@ fi
 )
 rm "$work/moved-cache"
 unset CRF_BOUND_CACHE_ROOT
+
+# A GitHub controller must leave host-package GitLab jobs and sidecars alone.
+# shellcheck disable=SC2329
+(
+  boot_autostart_stop() { return 0; }
+  recommendation_history_stop() { return 0; }
+  autoscale_stop() { return 0; }
+  imageupdate_stop() { return 0; }
+  lifecycle_stop() { return 0; }
+  reconcile_stop() { return 0; }
+  managed_names() { return 0; }
+  github_drain_recover() { return 0; }
+  gitlab_assert_no_orphan_manager_configs() { touch "$work/gitlab-cleanup"; }
+  gitlab_stop_cleanup() { touch "$work/gitlab-cleanup"; }
+  gitlab_cleanup_orphan_sidecars() { touch "$work/gitlab-cleanup"; }
+  cleanup_orphan_github_validations() { return 0; }
+  docker() { return 1; }
+  firewall_clear() { return 0; }
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" cmd_stop drained
+  test ! -e "$work/gitlab-cleanup"
+)
 
 expect() {
   local actual=0
