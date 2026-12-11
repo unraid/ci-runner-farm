@@ -43,6 +43,7 @@ if [ "$1" = inspect ] && [ "$4" = "$TEST_CONTROLLER" ]; then
       root=$(realpath "$TEST_ROOT")
       printf '%s|%s\n' "$root" "$root"
       if [ -e "$TEST_ROOT/extra-mount" ]; then printf '%s/docker/%s|/overlay\n' "$root" "$TEST_SLOT"; fi
+      if [ -e "$TEST_ROOT/shadowed-mount" ]; then printf '/unrelated-source|%s/docker\n' "$root"; fi
       ;;
     *) exit 1 ;;
   esac
@@ -165,6 +166,12 @@ if github_drain_recover; then
   exit 1
 fi
 rm "$work/extra-mount"
+touch "$work/shadowed-mount"
+if github_drain_recover; then
+  echo 'recovery ignored a controller bind that shadows the store' >&2
+  exit 1
+fi
+rm "$work/shadowed-mount"
 github_drain_recover
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
 test ! -e "$work/.controller/drain/$TEST_CONTAINER"

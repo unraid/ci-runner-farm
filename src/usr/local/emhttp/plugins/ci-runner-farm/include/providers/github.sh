@@ -1305,7 +1305,7 @@ github_registry_credentials() {
 # Ignore the controller's own cache-root bind. Continue accounting for other
 # mounts on that controller, other containers, and the host mount table.
 github_drain_controller_exclusion() {
-  local directory="$1" root="$2" id="${CRF_CONTROLLER_CONTAINER_ID:-}" owner labels mounts source dest canonical
+  local directory="$1" root="$2" id="${CRF_CONTROLLER_CONTAINER_ID:-}" owner labels mounts source dest canonical target
   [ -n "$id" ] || return 0
   [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
   owner="${CRF_CONTAINER_PARENT_LABEL#*=}"
@@ -1315,7 +1315,10 @@ github_drain_controller_exclusion() {
   while IFS='|' read -r source dest; do
     [ -n "$source" ] || continue
     canonical="$(realpath -m -- "$source")" || return 1
-    if crf_mount_destinations_overlap "$directory" "$canonical"; then
+    [[ "$dest" = /* ]] || return 1
+    target="$(realpath -m -- "$dest")" || return 1
+    if crf_mount_destinations_overlap "$directory" "$canonical" ||
+      crf_mount_destinations_overlap "$directory" "$target"; then
       [ "$source" = "$root" ] && [ "$dest" = "$root" ] || return 1
     fi
   done <<< "$mounts"
