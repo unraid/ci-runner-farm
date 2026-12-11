@@ -12,6 +12,7 @@ source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
 export TEST_ROOT="$work" PATH="$work/bin:$PATH"
 export TEST_SLOT=ci-runner-1 TEST_RUNNER=example-ci-runner-1-raabbcc
 export TEST_CONTAINER=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+export TEST_CONTROLLER=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 export CRF_CONTAINER_PARENT_LABEL=net.unraid.plugin.workload.parent=ci-runner-farm/controller
 export GH_SCOPE=org GH_OWNER=example-org RUNNER_DRAIN_GROUP_ID=23
 
@@ -33,6 +34,18 @@ if [ "$1" = rm ]; then
 fi
 if [ "$1" = ps ]; then
   if [ ! -e "$TEST_ROOT/removed" ]; then printf '%s|%s\n' "$TEST_CONTAINER" "$TEST_SLOT"; fi
+  exit 0
+fi
+if [ "$1" = inspect ] && [ "$4" = "$TEST_CONTROLLER" ]; then
+  case "$3" in
+    *workload.id*) printf '%s|ci-runner-farm/controller\n' "$TEST_CONTROLLER" ;;
+    *Mounts*)
+      root=$(realpath "$TEST_ROOT")
+      printf '%s|%s\n' "$root" "$root"
+      if [ -e "$TEST_ROOT/extra-mount" ]; then printf '%s/docker/%s|/overlay\n' "$root" "$TEST_SLOT"; fi
+      ;;
+    *) exit 1 ;;
+  esac
   exit 0
 fi
 test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
@@ -60,6 +73,9 @@ provider_stop_owned_runner() {
 }
 crf_safe_cache_root() { realpath "$work"; }
 crf_docker_storage_references() {
+  if [ -n "${CRF_CONTROLLER_CONTAINER_ID:-}" ] && [ "${1:-}" != "$TEST_CONTROLLER" ]; then
+    printf 'consumer|%s\n' "$(realpath "$work")"
+  fi
   if [ -e "$work/referenced" ]; then
     printf 'consumer|%s/docker/%s\n' "$(realpath "$work")" "$TEST_SLOT"
   fi
@@ -135,6 +151,7 @@ test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
 test -f "$work/.controller/drain/$TEST_CONTAINER"
 rm "$work/purge-fails"
 mkdir -p "$work/docker/$TEST_SLOT"
+export CRF_CONTROLLER_CONTAINER_ID="$TEST_CONTROLLER"
 touch "$work/referenced"
 if github_drain_recover; then
   echo 'recovery purged a referenced store' >&2
@@ -142,6 +159,12 @@ if github_drain_recover; then
 fi
 test -f "$work/.controller/drain/$TEST_CONTAINER"
 rm "$work/referenced"
+touch "$work/extra-mount"
+if github_drain_recover; then
+  echo 'recovery ignored a separate overlapping controller mount' >&2
+  exit 1
+fi
+rm "$work/extra-mount"
 github_drain_recover
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
 test ! -e "$work/.controller/drain/$TEST_CONTAINER"

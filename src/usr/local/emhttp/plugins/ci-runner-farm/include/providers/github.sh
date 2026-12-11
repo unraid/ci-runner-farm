@@ -923,8 +923,8 @@ github_purge_drained_storage() {
   root="$(crf_safe_cache_root)" || return 1
   path="$root/docker/$slot"
   [ "$(realpath -m -- "$path")" = "$path" ] || return 1
-  if [ -e "$path" ]; then github_pooled_slot_unreferenced "$path" || return 1; fi
-  github_purge_runner_storage "$slot"
+  if [ -e "$path" ]; then github_pooled_slot_unreferenced "$path" "$root" || return 1; fi
+  github_purge_runner_storage "$slot" "$root"
 }
 
 # If Docker removed a container before storage cleanup completed, finish
@@ -1302,9 +1302,33 @@ github_registry_credentials() {
 
 # Reuse the native Docker reference inventory before retiring pooled stores.
 # This is an observation fence, not authority to clean an externally owned store.
+# Ignore the controller's own cache-root bind. Continue accounting for other
+# mounts on that controller, other containers, and the host mount table.
+github_drain_controller_exclusion() {
+  local directory="$1" root="$2" id="${CRF_CONTROLLER_CONTAINER_ID:-}" owner labels mounts source dest canonical
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  owner="${CRF_CONTAINER_PARENT_LABEL#*=}"
+  labels="$(timeout -k 2 10 docker inspect -f '{{.Id}}|{{index .Config.Labels "net.unraid.plugin.id"}}/{{index .Config.Labels "net.unraid.plugin.workload.id"}}' "$id")" || return 1
+  [ "$labels" = "$id|$owner" ] || return 1
+  mounts="$(timeout -k 2 10 docker inspect -f '{{range .Mounts}}{{printf "%s|%s\n" .Source .Destination}}{{end}}' "$id")" || return 1
+  while IFS='|' read -r source dest; do
+    [ -n "$source" ] || continue
+    canonical="$(realpath -m -- "$source")" || return 1
+    if crf_mount_destinations_overlap "$directory" "$canonical"; then
+      [ "$source" = "$root" ] && [ "$dest" = "$root" ] || return 1
+    fi
+  done <<< "$mounts"
+  printf '%s\n' "$id"
+}
+
 github_pooled_slot_unreferenced() {
-  local directory="$1" references kind path
-  references="$(crf_docker_storage_references)" \
+  local directory="$1" drain_root="${2:-}" references kind path excluded=""
+  if [ -n "$drain_root" ]; then
+    excluded="$(github_drain_controller_exclusion "$directory" "$drain_root")" \
+      || { err "Cannot verify the controller's cache mount; preserving it"; return 1; }
+  fi
+  references="$(crf_docker_storage_references "$excluded")" \
     || { err "Cannot verify pooled slot storage references; preserving it"; return 1; }
   while IFS='|' read -r kind path; do
     [ -n "$path" ] || continue
@@ -1727,7 +1751,7 @@ github_remove_runner() {
 }
 
 github_purge_runner_storage() {
-  local c="$1" root directory failed=0
+  local c="$1" drain_root="${2:-}" root directory failed=0
   root="$(crf_safe_cache_root)" || { err "refusing GitHub runner cleanup under unsafe CACHE_ROOT '$CACHE_ROOT'"; return 1; }
   case "$c" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
   directory="$root/work/$c"
@@ -1739,7 +1763,7 @@ github_purge_runner_storage() {
   if [ -e "$directory/podman-root" ] || [ -L "$directory/podman-root" ] \
     || [ -e "$directory/podman-runner" ] || [ -L "$directory/podman-runner" ]; then
     [ ! -L "$directory" ] && [ "$(realpath -e -- "$directory")" = "$directory" ] || return 1
-    github_pooled_slot_unreferenced "$directory" || return 1
+    github_pooled_slot_unreferenced "$directory" "$drain_root" || return 1
     if [ "${CRF_PURGE_INPLACE:-0}" != 1 ] && crf_stage_aside "$directory" "$root/work/.trash" "$c"; then
       github_work_trash_sweep_async
     else

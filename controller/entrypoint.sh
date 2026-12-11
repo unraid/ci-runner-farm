@@ -221,16 +221,26 @@ stop_fleet() {
 # workload ids; with host networking and a private cgroup namespace the
 # controller has no other reliable way to find itself. Without exactly one
 # match the engine falls back to the runner image.
-probe_image() {
-  local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids image
+self_container_id() {
+  local owner="${CRF_CONTAINER_PARENT_LABEL#*=}" ids
   ids="$(timeout -k 2 10 "$DOCKER" ps -q --no-trunc --filter "label=net.unraid.plugin.id=${owner%%/*}" \
     --filter "label=net.unraid.plugin.workload.id=${owner#*/}" 2>/dev/null)" || return 1
   [[ "$ids" =~ ^[0-9a-f]{64}$ ]] || return 1
-  image="$(timeout -k 2 10 "$DOCKER" inspect -f '{{.Image}}' "$ids" 2>/dev/null)" || return 1
+  printf '%s\n' "$ids"
+}
+
+probe_image() {
+  local image
+  image="$(timeout -k 2 10 "$DOCKER" inspect -f '{{.Image}}' "$1" 2>/dev/null)" || return 1
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   printf '%s\n' "$image"
 }
-if CRF_KVM_PROBE_IMAGE="$(probe_image)"; then
+if CRF_CONTROLLER_CONTAINER_ID="$(self_container_id)"; then
+  export CRF_CONTROLLER_CONTAINER_ID
+else
+  unset CRF_CONTROLLER_CONTAINER_ID
+fi
+if [ -n "${CRF_CONTROLLER_CONTAINER_ID:-}" ] && CRF_KVM_PROBE_IMAGE="$(probe_image "$CRF_CONTROLLER_CONTAINER_ID")"; then
   export CRF_KVM_PROBE_IMAGE
 else
   unset CRF_KVM_PROBE_IMAGE
