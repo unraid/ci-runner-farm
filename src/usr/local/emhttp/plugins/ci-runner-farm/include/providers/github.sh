@@ -818,19 +818,19 @@ github_drain_registration() {
   local base="$1" name="$2"
   GH_API_NO_CACHE=1 gh_api GET "${base}/actions/runners?per_page=100&name=$(urlencode "$name")" |
     php -r '
-      $data = json_decode(stream_get_contents(STDIN), true);
-      $rows = $data["runners"] ?? null;
-      if (!is_array($rows) || ($data["total_count"] ?? null) !== count($rows)) exit(1);
+      $data = json_decode(stream_get_contents(STDIN));
+      $rows = $data->runners ?? null;
+      if (!is_array($rows) || ($data->total_count ?? null) !== count($rows)) exit(1);
       foreach ($rows as $row) {
-        if (!is_string($row["name"] ?? null) || $row["name"] === ""
-            || !is_int($row["id"] ?? null) || $row["id"] <= 0 || !is_bool($row["busy"] ?? null)
-            || !in_array($row["status"] ?? null, ["online", "offline"], true)) exit(1);
+        if (!is_string($row->name ?? null) || $row->name === ""
+            || !is_int($row->id ?? null) || $row->id <= 0 || !is_bool($row->busy ?? null)
+            || !in_array($row->status ?? null, ["online", "offline"], true)) exit(1);
       }
-      $matches = array_values(array_filter($rows, fn($row) => ($row["name"] ?? null) === $argv[1]));
+      $matches = array_values(array_filter($rows, fn($row) => $row->name === $argv[1]));
       if (count($matches) === 0) { echo "absent"; exit(0); }
       if (count($matches) !== 1) exit(1);
       $row = $matches[0];
-      printf("%d %s", $row["id"], $row["busy"] ? "busy" : "idle");
+      printf("%d %s", $row->id, $row->busy ? "busy" : "idle");
     ' -- "$name"
 }
 
@@ -844,8 +844,8 @@ github_drain_group_access_closed() {
       && ($group["allows_public_repositories"] ?? null) === false ? 0 : 1);
   ' -- "${group##*/}" || return 1
   GH_API_NO_CACHE=1 gh_api GET "$group/repositories?per_page=1" | php -r '
-    $access = json_decode(stream_get_contents(STDIN), true);
-    exit(($access["total_count"] ?? null) === 0 && ($access["repositories"] ?? null) === [] ? 0 : 1);
+    $access = json_decode(stream_get_contents(STDIN));
+    exit(($access->total_count ?? null) === 0 && ($access->repositories ?? null) === [] ? 0 : 1);
   '
 }
 
@@ -855,14 +855,14 @@ github_drain_group_member() {
   for ((page=1; page<=GITHUB_LIST_PAGE_LIMIT; page++)); do
     response="$(GH_API_NO_CACHE=1 gh_api GET "$group/runners?per_page=100&page=$page")" || return 2
     result="$(printf '%s\n' "$response" | php -r '
-      $data = json_decode(stream_get_contents(STDIN), true);
-      $rows = $data["runners"] ?? null;
-      $total = $data["total_count"] ?? null;
+      $data = json_decode(stream_get_contents(STDIN));
+      $rows = $data->runners ?? null;
+      $total = $data->total_count ?? null;
       if (!is_array($rows) || !is_int($total) || $total < 0) exit(1);
       $found = false;
       foreach ($rows as $row) {
-        if (($row["id"] ?? null) !== (int) $argv[1]) continue;
-        if (($row["name"] ?? null) !== $argv[2]) exit(1);
+        if (($row->id ?? null) !== (int) $argv[1]) continue;
+        if (($row->name ?? null) !== $argv[2]) exit(1);
         $found = true;
       }
       printf("%d %s", $total, $found ? "found" : "missing");
@@ -918,6 +918,15 @@ github_drain_record() {
   sync -f "${path%/*}"
 }
 
+github_purge_drained_storage() {
+  local slot="$1" root path
+  root="$(crf_safe_cache_root)" || return 1
+  path="$root/docker/$slot"
+  [ "$(realpath -m -- "$path")" = "$path" ] || return 1
+  if [ -e "$path" ]; then github_pooled_slot_unreferenced "$path" || return 1; fi
+  github_purge_runner_storage "$slot"
+}
+
 # If Docker removed a container before storage cleanup completed, finish
 # that exact retired slot. A different container or registration keeps the
 # record pending and prevents a false stopped result.
@@ -929,9 +938,12 @@ github_drain_recover() {
     [ -e "$path" ] || continue
     id="${path##*/}"
     [[ "$id" =~ ^[0-9a-f]{64}$ && -f "$path" && ! -L "$path" ]] || return 1
-    if grep -q "^$id|" <<< "$containers"; then continue; fi
     IFS='|' read -r slot base name runner_id phase < "$path" || return 1
     [[ "$slot" =~ ^ci-runner-([0-9]+|[a-z][a-z0-9-]{0,23}-[0-9]+)$ ]] || return 1
+    if grep -q "^$id|" <<< "$containers"; then
+      grep -Fxq "$id|$slot" <<< "$containers" || return 1
+      continue
+    fi
     case "$base" in
       "/orgs/$GH_OWNER") [ "$GH_SCOPE" = org ] || return 1 ;;
       /repos/*) [[ "$base" =~ ^/repos/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ && "$GH_SCOPE" = repo ]] || return 1 ;;
@@ -940,7 +952,7 @@ github_drain_recover() {
     [[ "$name" =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
     [ "$phase" = retiring ] && ! grep -q "|$slot$" <<< "$containers" || return 1
     [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
-    github_purge_runner_storage "$slot" || return 1
+    github_purge_drained_storage "$slot" || return 1
     rm -- "$path" || return 1
   done
 }
@@ -1040,7 +1052,7 @@ github_drain_runner() {
   fi
   github_drain_record "$record_path" "$slot|$base|$name|$runner_id|retiring" || return 1
   timeout 30 docker rm "$id" >/dev/null || return 1
-  github_purge_runner_storage "$slot" || return 1
+  github_purge_drained_storage "$slot" || return 1
   rm -- "$record_path"
 }
 

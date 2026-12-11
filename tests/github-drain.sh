@@ -59,6 +59,11 @@ provider_stop_owned_runner() {
   touch "$work/exited"
 }
 crf_safe_cache_root() { realpath "$work"; }
+crf_docker_storage_references() {
+  if [ -e "$work/referenced" ]; then
+    printf 'consumer|%s/docker/%s\n' "$(realpath "$work")" "$TEST_SLOT"
+  fi
+}
 github_purge_runner_storage() {
   [ "$1" = "$TEST_SLOT" ] && [ -e "$work/removed" ] || return 1
   [ ! -e "$work/purge-fails" ] || return 1
@@ -74,7 +79,7 @@ gh_api() {
       if [ -e "$work/absent" ]; then
         printf '{"total_count":0,"runners":[]}\n'
       elif [ -e "$work/malformed" ]; then
-        printf '{"total_count":1,"runners":[{}]}\n'
+        printf '{"total_count":0,"runners":{}}\n'
       else
         printf '{"total_count":1,"runners":[{"id":%s,"name":"%s","status":"online","busy":%s}]}\n' \
           "$(cat "$work/runner-id")" "$TEST_RUNNER" "$(cat "$work/busy")"
@@ -83,6 +88,7 @@ gh_api() {
       echo '{"id":23,"default":false,"inherited":false,"visibility":"selected","allows_public_repositories":false}' ;;
     "GET /orgs/example-org/actions/runner-groups/23/repositories?per_page=1")
       if [ -e "$work/public" ]; then echo '{"total_count":1,"repositories":[{"id":52}]}'
+      elif [ -e "$work/bad-repos" ]; then echo '{"total_count":0,"repositories":{}}'
       else echo '{"total_count":0,"repositories":[]}'; fi ;;
     "GET /orgs/example-org/actions/runner-groups/23/runners?per_page=100&page=1")
       if [ -e "$work/moved" ]; then
@@ -128,6 +134,14 @@ expect 1
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
 test -f "$work/.controller/drain/$TEST_CONTAINER"
 rm "$work/purge-fails"
+mkdir -p "$work/docker/$TEST_SLOT"
+touch "$work/referenced"
+if github_drain_recover; then
+  echo 'recovery purged a referenced store' >&2
+  exit 1
+fi
+test -f "$work/.controller/drain/$TEST_CONTAINER"
+rm "$work/referenced"
 github_drain_recover
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
 test ! -e "$work/.controller/drain/$TEST_CONTAINER"
@@ -165,12 +179,16 @@ export TEST_SCOPE=repo
 GH_SCOPE=repo
 expect 75
 unset TEST_SCOPE
+rm "$work/.controller/drain/$TEST_CONTAINER"
 GH_SCOPE=org
 RUNNER_DRAIN_GROUP_ID=23
 touch "$work/unknown"
 expect 1
 rm "$work/unknown"
 touch "$work/public"
+expect 1
+rm "$work/public"
+touch "$work/bad-repos"
 expect 1
 test ! -e "$work/moved"
 test ! -e "$work/docker.log"

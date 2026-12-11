@@ -30,7 +30,9 @@ cat >"$work/engine" <<ENGINE
 #!/usr/bin/env bash
 echo "\$1" >>"$work/calls"
 case "\$1" in
-  stop-drained) exit "\$(cat "$work/stop-rc" 2>/dev/null || echo 0)" ;;
+  stop-drained)
+    printf '%s\n' "\$CRF_CFGDIR" "\${CRF_GITHUB_APP_TOKEN_FILE:-unset}" >"$work/drain-env"
+    exit "\$(cat "$work/stop-rc" 2>/dev/null || echo 0)" ;;
   start)
     printf '%s\n' "\${CRF_HISTORY_FILE:-unset}" >"$work/history-env"
     printf '%s\n' "\${CRF_HOST_VIEW:-unset}" >"$work/host-view-env"
@@ -81,7 +83,7 @@ launch() {
 }
 terminate() { kill -TERM "$pid"; wait "$pid" || true; pid=""; }
 reset() {
-  rm -rf -- "$work/config" "$work/control" "$work/run" "$work/calls" "$work/start-rc" "$work/stop-rc" \
+  rm -rf -- "$work/config" "$work/control" "$work/run" "$work/drain-config" "$work/calls" "$work/start-rc" "$work/stop-rc" \
     "$work/lifecycle" "$work/lifecycle-start-fixes" "$work/managed" "$work/history-env" "$work/host-view-env" "$work/cache" "$work/no-builtin-image" "$work/no-self" "$work/probe-image-env"
   mkdir -p "$work/config"
 }
@@ -96,6 +98,9 @@ wait_for "$work/control/state" running
 [ -x "$work/run/host-helpers/runner-job-cleanup.sh" ] || fail "hook not staged"
 [ -s "$work/control/heartbeat" ] || fail "no heartbeat"
 request_id=0123456789abcdef0123456789abcdef
+mkdir "$work/drain-config"
+printf '%s\n' 'GH_APP_INSTALLATION_ID="222"' >"$work/drain-config/ci-runner-farm.cfg"
+printf '%s\n' 'stale' >"$work/run/drain-github-token"
 echo 75 >"$work/stop-rc"
 printf 'stop %s\n' "$request_id" >"$work/control/request"
 wait_for "$work/control/state" stopping
@@ -104,6 +109,8 @@ wait_count stop-drained 1
 echo 0 >"$work/stop-rc"
 wait_for "$work/control/state" stopped
 wait_for "$work/control/stop-result" "$request_id stopped"
+wait_for "$work/drain-env" "$(printf '%s\n' "$work/drain-config" "$work/run/drain-github-token")"
+[ ! -e "$work/run/drain-github-token" ] || fail "drain credential cache remained"
 stop_calls="$(count stop-drained)"
 rm -f "$work/control/request"
 wait_count start 2

@@ -55,6 +55,7 @@ export CRF_FIREWALL=unmanaged
 # probe container and runner CPU time from Docker's stats API (U8-2942).
 export CRF_HOST_VIEW=docker
 CFG="$CRF_CFGDIR/ci-runner-farm.cfg"
+DRAIN_TOKEN_FILE="$CRF_RUNDIR/drain-github-token"
 
 state() {
   local tmp="$CRF_CONTROL_DIR/.state.$$"
@@ -148,7 +149,8 @@ engine() {
   if [ "$1" = stop-drained ]; then
     local drain_config="${CRF_CONTROL_DIR%/*}/drain-config"
     if [ -f "$drain_config/ci-runner-farm.cfg" ]; then
-      CRF_CFGDIR="$drain_config" timeout --kill-after=10 "$2" "$ENGINE" "$1" &
+      CRF_CFGDIR="$drain_config" CRF_GITHUB_APP_TOKEN_FILE="$DRAIN_TOKEN_FILE" \
+        timeout --kill-after=10 "$2" "$ENGINE" "$1" &
     else
       timeout --kill-after=10 "$2" "$ENGINE" "$1" &
     fi
@@ -168,6 +170,10 @@ stop_result() {
   printf '%s %s\n' "$1" "$2" >"$tmp" && mv -f -- "$tmp" "$CRF_CONTROL_DIR/stop-result"
 }
 
+clear_drain_token() {
+  rm -f -- "$DRAIN_TOKEN_FILE" "$DRAIN_TOKEN_FILE.expires" "$DRAIN_TOKEN_FILE.retry" "$DRAIN_TOKEN_FILE.refresh"
+}
+
 # The engine closes local admission and removes only runners that have
 # completed work. A waiting or failed drain leaves the stop request in effect.
 stop_fleet() {
@@ -177,23 +183,27 @@ stop_fleet() {
     deadline=$((SECONDS + STOP_WAIT_SECONDS))
     outcome="failed"
     state "stopping"
-    while [ "$(request)" = "$intent" ]; do
-      remaining=$((deadline - SECONDS))
-      [ "$remaining" -gt 0 ] || break
-      rc=0
-      # The pass itself is bounded too. On timeout, the engine retains any
-      # unfinished runner and its registration for a later drain retry.
-      engine stop-drained "$remaining" || rc=$?
-      case "$rc" in
-        0) outcome="stopped"; break ;;
-        75)
-          [ "$SECONDS" -lt "$deadline" ] || break
-          sleep "$STOP_POLL_SECONDS" & wait $!
-          heartbeat
-          ;;
-        *) break ;;
-      esac
-    done
+    # A new request can change the App or its installation. Keep the drain
+    # cache separate from the live process and clear it before every retry.
+    if clear_drain_token; then
+      while [ "$(request)" = "$intent" ]; do
+        remaining=$((deadline - SECONDS))
+        [ "$remaining" -gt 0 ] || break
+        rc=0
+        # An unfinished runner and its registration survive a timed-out pass.
+        engine stop-drained "$remaining" || rc=$?
+        case "$rc" in
+          0) outcome="stopped"; break ;;
+          75)
+            [ "$SECONDS" -lt "$deadline" ] || break
+            sleep "$STOP_POLL_SECONDS" & wait $!
+            heartbeat
+            ;;
+          *) break ;;
+        esac
+      done
+    fi
+    clear_drain_token || outcome="failed"
     if [ "$outcome" = stopped ]; then
       state "stopped"
     else

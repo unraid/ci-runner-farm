@@ -3728,6 +3728,9 @@ cmd_stop() {
     err "runner managers remain after stop: $(printf '%s' "$remaining_managers" | tr '\n' ' ')"
     return 1
   fi
+  if [ "$mode" = drained ]; then
+    github_drain_recover || { err "runner cleanup remains unresolved"; return 1; }
+  fi
   # A manager deleted manually outside this transaction can leave the only
   # reusable token/system-ID pair capable of exact manager-only unregister.
   # Preserve that retry material and require the explicit break-glass action;
