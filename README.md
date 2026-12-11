@@ -214,6 +214,22 @@ work pauses as it does with no token, and the farm never falls back to the PAT.
 At boot the farm retries the mint for up to ten minutes while the network comes
 up. Clear both IDs to return to the PAT.
 
+### Graceful Stop for GitHub organization runners
+
+Set **Graceful Stop group ID** (`RUNNER_DRAIN_GROUP_ID`) to the numeric ID of a
+private organization runner group with selected repositories and an empty
+repository list. Use a separate group for normal job routing. Graceful Stop
+works with persistent and ephemeral runners and uses the same runner-management
+permissions as the farm's GitHub App or organization PAT. Leave the field blank
+for the existing Stop behavior.
+
+Stop and Restart withdraw runners from routing and give active jobs up to 15
+minutes to finish. The web actions run in the background and report progress in
+the Fleet log. CLI Stop, Restart, and uninstall wait for the result. If the
+drain fails or times out, active jobs stay in place and new runner starts stay
+paused. Correct the reported issue, then retry Stop to complete the drain before
+starting the fleet or changing its cache folder or organization.
+
 ## GitLab setup
 
 ### 1. Create the runner in GitLab

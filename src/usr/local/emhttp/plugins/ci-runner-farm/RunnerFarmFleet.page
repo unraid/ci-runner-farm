@@ -13,6 +13,7 @@ Tag="server"
 <div id="crf-sec" class="crf-banner crf-banner-sec" style="display:none"></div>
 <div id="crf-warn" class="crf-banner crf-banner-warn" style="display:none"></div>
 <div id="crf-migrate" class="crf-banner crf-banner-info" style="display:none"></div>
+<div id="crf-graceful-stop" class="crf-banner crf-banner-info" role="status" style="display:none">Graceful Stop pending. Check the Fleet log for progress.</div>
 
 <div class="crf-stats" id="crf-stats">
   <uui-card-wrapper class="crf-stat"><div class="crf-stat-inner"><span class="crf-stat-label">Runners up</span><span class="crf-stat-value" id="crf-s-up">&ndash;</span></div></uui-card-wrapper>
@@ -148,20 +149,36 @@ function crfFarmLog(){
 crfFarmLog(); setInterval(crfFarmLog,10000);
 /* Lightweight theme-following toast for action feedback. */
 const CRF_TOAST_MSG={start:'Fleet started',stop:'Fleet stopped',restart:'Fleet restarted',validate:'Validation finished'};
-function crfDoAction(a){ crfPost({action:a}).then(o=>{crfLog(o); crfRefresh(); if(o.ok!==false) crfToast(CRF_TOAST_MSG[a]||a); else crfToast((CRF_TOAST_MSG[a]||a)+' failed'+(o.error?': '+o.error:'')); }).catch(e=>{ crfToast((CRF_TOAST_MSG[a]||a)+' failed'); console.error('ci-runner-farm '+a+':',e); }); }
+function crfDoAction(a){
+  crfPost({action:a}).then(o=>{
+    crfLog(o);
+    crfRefresh();
+    if(o.queued){
+      crfUserLog=false;
+      crfToast(a==='stop'?'Graceful Stop requested':'Graceful Restart requested');
+      crfFarmLog();
+    }else if(o.ok!==false){
+      crfToast(CRF_TOAST_MSG[a]||a);
+    }else{
+      crfToast((CRF_TOAST_MSG[a]||a)+' failed'+(o.error?': '+o.error:''));
+    }
+  }).catch(e=>{ crfToast((CRF_TOAST_MSG[a]||a)+' failed'); console.error('ci-runner-farm '+a+':',e); });
+}
 function crfAction(a){
-  /* Confirm the live impact when any runner is mid-job. GitLab managers drain
-     gracefully with SIGQUIT; GitHub keeps its existing force-stop behavior. */
+  /* Confirm the configured Stop behavior when a runner is mid-job. */
   if((a==='stop'||a==='restart')&&window.swal){
     const busy=((window.CRF_LAST||{}).runners||[]).filter(r=>r.state==='running'&&r.phase==='busy');
     if(busy.length){
       const lines=busy.map(r=>r.name+(r.job?' — '+r.job:'')).join('\n');
       const farmProvider=(window.CRF_LAST||{}).provider||'github';
+      const graceful=(window.CRF_LAST||{}).graceful_stop||(window.CRF_LAST||{}).graceful_stop_pending;
       const gitlabBusy=busy.filter(r=>(r.provider||farmProvider)==='gitlab');
       const githubBusy=busy.filter(r=>(r.provider||farmProvider)!=='gitlab');
       const impact=[
         gitlabBusy.length ? 'GitLab managers stop accepting work and wait for their '+gitlabBusy.length+' job'+(gitlabBusy.length>1?'s':'')+' to finish; the configured graceful-shutdown timeout is the force-stop limit.' : '',
-        githubBusy.length ? githubBusy.length+' GitHub job'+(githubBusy.length>1?'s will':' will')+' fail and re-queue.' : ''
+        githubBusy.length ? (graceful
+          ? 'GitHub runners will finish their current jobs before removal.'
+          : githubBusy.length+' GitHub job'+(githubBusy.length>1?'s will':' will')+' fail and re-queue.') : ''
       ].filter(Boolean).join(' ');
       swal({title:(a==='stop'?'Stop':'Restart')+' the fleet?',
         text:busy.length+' runner'+(busy.length>1?'s are':' is')+' mid-job:\n'+lines+'\n\n'+impact,
@@ -255,6 +272,8 @@ function crfRefresh(){
     const provider=(d.provider==='gitlab'||d.provider==='github')?d.provider:((d.runners||[]).some(r=>r.provider==='gitlab')?'gitlab':'github');
     const warn=document.getElementById('crf-warn');
     if(warn){ if(d.warning){ warn.textContent='⚠ '+d.warning; warn.style.display='block'; } else { warn.textContent=''; warn.style.display='none'; } }
+    const gracefulStop=document.getElementById('crf-graceful-stop');
+    if(gracefulStop) gracefulStop.style.display=d.graceful_stop_pending?'block':'none';
     const sec=document.getElementById('crf-sec');
     if(sec){ if(d.security){ sec.textContent='🔒 '+d.security; sec.style.display='block'; } else { sec.textContent=''; sec.style.display='none'; } }
     // Runners still on a previous baked config after a settings change — the reconciler

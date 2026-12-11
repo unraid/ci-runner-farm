@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ "$#" -eq 0 ]; then
+  export TEST_ROOT CRF_SOURCE_ONLY=1 CRF_CFGDIR CRF_RUNDIR
+  TEST_ROOT="$(mktemp -d)"
+  CRF_CFGDIR="$TEST_ROOT/config"
+  CRF_RUNDIR="$TEST_ROOT/runtime"
+  mkdir -p "$CRF_CFGDIR" "$CRF_RUNDIR"
+  trap 'rm -rf -- "$TEST_ROOT"' EXIT
+fi
+
+# shellcheck source=/dev/null
+source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
+
+# The real runner engine invokes these fixtures through the stop transaction.
+# shellcheck disable=SC2329
+{
+  cmd_start() { controller_admission_open && touch "$TEST_ROOT/restarted"; }
+  crf_safe_cache_root() { printf '%s\n' "$CACHE_ROOT"; }
+  managed_names() { return 0; }
+  docker() { [ "$1" = ps ]; }
+  boot_autostart_stop() {
+    [ -f "$TEST_ROOT/hold" ] || return 0
+    touch "$TEST_ROOT/worker-ready"
+    for ((i=0; i<100; i++)); do
+      [ -f "$TEST_ROOT/release-worker" ] && return 0
+      sleep 0.05
+    done
+    return 1
+  }
+  recommendation_history_stop() { return 0; }
+  autoscale_stop() { return 0; }
+  imageupdate_stop() { return 0; }
+  lifecycle_stop() { return 0; }
+  reconcile_stop() { return 0; }
+  github_drain_recover() { [ ! -e "$TEST_ROOT/drain-error" ]; }
+  quiesce_gitlab_managers_for_stop() { touch "$TEST_ROOT/ordinary-stop"; }
+  gitlab_assert_no_orphan_manager_configs() { return 0; }
+  gitlab_stop_cleanup() { return 0; }
+  gitlab_cleanup_orphan_sidecars() { return 0; }
+  firewall_clear() { return 0; }
+}
+
+case "${1:-}" in
+  legacy-drain-worker) legacy_drain_worker "$2"; exit ;;
+  legacy-drain-pass) legacy_drain_pass; exit ;;
+esac
+
+write_config() {
+  printf 'CI_PROVIDER="github"\nGH_SCOPE="org"\nGH_OWNER="%s"\nCACHE_ROOT="%s"\nRUNNER_DRAIN_GROUP_ID="%s"\n' \
+    "$1" "$TEST_ROOT/cache" "$2" >"$CRF_CFGDIR/ci-runner-farm.cfg"
+}
+
+# Existing installations take the original synchronous Stop path.
+write_config example-org ''
+with_fleet_lock wait cmd_fleet_ui stop
+test -f "$TEST_ROOT/ordinary-stop"
+test ! -e "$CRF_CFGDIR/graceful-stop"
+rm -- "$TEST_ROOT/ordinary-stop"
+
+# A failed pass preserves the durable fence. Changed settings may not bypass
+# the fence or retire runners from a different organization.
+write_config example-org 23
+touch "$TEST_ROOT/drain-error"
+! with_fleet_lock wait cmd_stop || exit 1
+test -f "$CRF_CFGDIR/graceful-stop"
+! controller_admission_open || exit 1
+! with_fleet_lock wait cmd_scale 0 || exit 1
+test ! -e "$TEST_ROOT/ordinary-stop"
+"$0" legacy-drain-pass && exit 1
+write_config other-org 23
+! with_fleet_lock wait cmd_stop || exit 1
+write_config example-org ''
+! with_fleet_lock wait cmd_stop || exit 1
+test -f "$CRF_CFGDIR/graceful-stop"
+test ! -e "$TEST_ROOT/ordinary-stop"
+
+rm -- "$TEST_ROOT/drain-error"
+write_config example-org 23
+with_fleet_lock wait cmd_stop
+test ! -e "$CRF_CFGDIR/graceful-stop"
+test ! -e "$TEST_ROOT/ordinary-stop"
+
+# The web response returns while its worker owns the fleet lock. The worker
+# clears the marker before Restart brings capacity back.
+touch "$TEST_ROOT/hold"
+rc=0
+with_fleet_lock wait cmd_fleet_ui restart || rc=$?
+test "$rc" -eq 76
+for ((i=0; i<100; i++)); do
+  [ -f "$TEST_ROOT/worker-ready" ] && break
+  sleep 0.05
+done
+test -f "$TEST_ROOT/worker-ready"
+test -f "$CRF_CFGDIR/graceful-stop"
+if flock -n "$CRF_RUNDIR/fleet.lock" true; then
+  echo 'queued drain released fleet ownership early' >&2
+  exit 1
+fi
+touch "$TEST_ROOT/release-worker"
+flock -w 5 "$CRF_RUNDIR/fleet.lock" true
+test ! -e "$CRF_CFGDIR/graceful-stop"
+test -f "$TEST_ROOT/restarted"
+grep -q 'Graceful restart completed.' "$CRF_RUNDIR/graceful-stop.log"
+echo 'legacy graceful stop: ok'

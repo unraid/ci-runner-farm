@@ -966,6 +966,35 @@ github_drain_recover() {
   done
 }
 
+github_verify_legacy_drain_cache() {
+  local id="$1" slot="$2" root label mounts destination source spec expected verified=false
+  root="$(crf_safe_cache_root)" || return 1
+  label="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.ci-runner-farm.cache-root"}}' "$id")" || return 1
+  case "$label" in
+    "$root") return 0 ;;
+    ''|'<no value>') ;;
+    *) return 1 ;;
+  esac
+  # Older host-package runners carry no cache label. Require an exact farm
+  # bind under the current root, and reject contradictory slot mounts.
+  mounts="$(timeout 10 docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{printf "%s|%s\n" .Destination .Source}}{{end}}{{end}}' "$id")" || return 1
+  while IFS='|' read -r destination source; do
+    [ -n "$source" ] || continue
+    source="$(realpath -m -- "$source")" || return 1
+    case "$destination|$source" in
+      "/var/lib/docker|$root/docker/$slot"|"/_work|$root/work/$slot"|"/_work|$root/work/$slot/workspace") verified=true ;;
+      '/var/lib/docker|'*|'/_work|'*) return 1 ;;
+      *)
+        for spec in $CACHE_MOUNTS; do
+          [ "${spec#*:}" = "$destination" ] || continue
+          expected="$(crf_safe_mount_subdir "${spec%%:*}")" || continue
+          if [ "$source" = "$expected" ]; then verified=true; fi
+        done ;;
+    esac
+  done <<< "$mounts"
+  [ "$verified" = true ]
+}
+
 # Run under the fleet lock after replacement workers have stopped. Preserve
 # live and uncertain owners. A stopped container retains the exact name
 # until we have verified the removal of its registration.
@@ -975,10 +1004,15 @@ github_drain_runner() {
   local state_format='{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}'
   snapshot="$(managed_runner_snapshot "$slot")" || return 1
   IFS='|' read -r id provider _ <<< "$snapshot"
-  [ "$provider" = github ] || { err "unsupported provider in controller drain for $slot"; return 1; }
-  parent="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}' "$id")" || return 1
-  [ -n "$parent" ] && [ "net.unraid.plugin.workload.parent=$parent" = "${CRF_CONTAINER_PARENT_LABEL:-}" ] \
-    || { err "cannot verify controller ownership for $slot"; return 1; }
+  [ "$provider" = github ] || { err "Graceful GitHub Stop cannot drain $provider runner $slot"; return 1; }
+  if legacy_drain_pending; then
+    github_verify_legacy_drain_cache "$id" "$slot" \
+      || { err "cannot verify the cache folder for $slot; preserving the runner"; return 1; }
+  else
+    parent="$(timeout 10 docker inspect --format '{{index .Config.Labels "net.unraid.plugin.workload.parent"}}' "$id")" || return 1
+    [ -n "$parent" ] && [ "net.unraid.plugin.workload.parent=$parent" = "${CRF_CONTAINER_PARENT_LABEL:-}" ] \
+      || { err "cannot verify controller ownership for $slot"; return 1; }
+  fi
   base="$(github_drain_runner_base "$id")" || { err "cannot verify registration scope for $slot"; return 1; }
   name="$(timeout 10 docker inspect --format "{{index .Config.Labels \"$GITHUB_RUNNER_NAME_LABEL\"}}" "$id")" || return 1
   case "$name" in
@@ -1532,6 +1566,10 @@ github_build_args() {
     -e RUNNER_WORKDIR="/_work"
     -e npm_config_cache="/home/runner/.npm"
   )
+  local cache_binding
+  if [ -z "${CRF_BOUND_CACHE_ROOT:-}" ] && cache_binding="$(crf_safe_cache_root 2>/dev/null)"; then
+    ARGS+=( --label "net.unraid.ci-runner-farm.cache-root=$cache_binding" )
+  fi
   github_pool_labels_exact && ARGS+=( -e NO_DEFAULT_LABELS=true )
   [ -z "$kvm_gid" ] || ARGS+=( --device /dev/kvm --group-add "$kvm_gid" -e "KVM_GID=$kvm_gid" )
   [ "$EPHEMERAL" = "true" ] && ARGS+=( -e EPHEMERAL="true" )

@@ -65,11 +65,17 @@ if [ "$1" = inspect ] && { [ "$4" = ci-runner-mirror ] || [ "$4" = "$TEST_MIRROR
 fi
 test "$1" = inspect && test "$2" = --format && test "$4" = "$TEST_CONTAINER"
 case "$3" in
-  *cache-root*)
+  *workload.parent*cache-root*)
     root="$TEST_ROOT"
     if [ -e "$TEST_ROOT/moved-cache" ]; then root="$root/previous-cache"; fi
     printf 'ci-runner-farm/controller|%s\n' "$root" ;;
-  *workload.parent*) printf '%s\n' "ci-runner-farm/controller" ;;
+  *cache-root*)
+    if [ -f "$TEST_ROOT/cache-label" ]; then cat "$TEST_ROOT/cache-label"; fi ;;
+  *Mounts*)
+    cat "$TEST_ROOT/runner-mounts" ;;
+  *workload.parent*)
+    test ! -e "$TEST_ROOT/legacy-runner"
+    printf '%s\n' "ci-runner-farm/controller" ;;
   *runner-name*) printf '%s\n' "$TEST_RUNNER" ;;
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" ;;
   *".State.Status"*)
@@ -385,4 +391,27 @@ touch "$work/bad-repos"
 expect 1
 test ! -e "$work/moved"
 test ! -e "$work/docker.log"
+
+# The legacy package proves the existing runner's cache binding without a
+# controller parent. A conflicting slot mount overrides shared cache evidence.
+rm "$work/bad-repos" "$work/.controller/drain/$TEST_CONTAINER"
+touch "$work/legacy-runner"
+legacy_drain_enabled
+legacy_drain_begin
+root="$(realpath "$work")"
+printf '/home/runner/.npm|%s/npm\n/var/lib/docker|%s/previous-cache/docker/%s\n' "$root" "$root" "$TEST_SLOT" >"$work/runner-mounts"
+expect 1
+test ! -e "$work/moved"
+printf '/home/runner/.npm|%s/npm\n' "$root" >"$work/runner-mounts"
+echo true >"$work/busy"
+expect 75
+test -e "$work/moved"
+echo false >"$work/busy"
+touch "$work/worker"
+expect 75
+test ! -e "$work/docker.log"
+rm "$work/worker"
+printf '%s\n' "$root" >"$work/cache-label"
+expect 0
+test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove\npurge')"
 echo 'github drain: ok'
