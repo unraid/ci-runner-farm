@@ -301,14 +301,19 @@ crf_storage_start_settings_valid() {
 # A fresh observation is not a reservation for future job writes. The existing
 # fleet owner serializes these boundaries; pressure never stops existing jobs.
 crf_core_docker_storage_admit() {
-  local sample version observed bytes inodes extra now
+  local sample="" version observed bytes inodes extra now
   local file="${CRF_DOCKER_CAPACITY_FILE:-}"
   if [ -z "$file" ] || [ ! -f "$file" ] || [ -L "$file" ]; then
     err "storage-start: Core Docker capacity is unavailable"
     return 1
   fi
-  sample="$(head --bytes=128 -- "$file")" || return 1
-  if [ "${#sample}" -ge 127 ] || [[ "$sample" = *$'\n'* ]]; then
+  # Read to EOF, a NUL, or 128 bytes. Only EOF admits a complete text sample.
+  if LC_ALL=C IFS= read -r -d '' -n 128 sample < "$file"; then
+    err "storage-start: invalid Core Docker capacity"
+    return 1
+  fi
+  sample=${sample%$'\n'}
+  if [[ "$sample" = *$'\n'* ]]; then
     err "storage-start: invalid Core Docker capacity"
     return 1
   fi
@@ -471,6 +476,7 @@ controller_verify_cache_owner() {
 start_owned_container() {
   runner_starts_allowed || return 1
   crf_storage_start_admit "$1" || return 1
+  controller_runner_bridge_ready || return 1
   controller_admission_open || return 1
   docker start "$2"
 }
@@ -478,6 +484,7 @@ start_owned_container() {
 run_owned_github_container() {
   runner_starts_allowed || return 1
   crf_storage_start_admit "${NAME_PREFIX}-$1" || return 1
+  controller_runner_bridge_ready || return 1
   clear_dangling_endpoint "${NAME_PREFIX}-$1" || return 1
   controller_admission_open || return 1
   docker run "${ARGS[@]}"
@@ -2488,12 +2495,20 @@ network_owned() {
   [ "$(docker network inspect -f '{{ index .Labels "net.unraid.ci-runner-farm" }}' "$1" 2>/dev/null)" = 1 ]
 }
 
+controller_runner_bridge_ready() {
+  if firewall_unmanaged && [ "$NETWORK_ISOLATION" = isolate ]; then
+    ensure_network
+  fi
+}
+
 ensure_network() {
   [ "$NETWORK_ISOLATION" = "off" ] && return 0
   if docker network inspect "$RUNNER_NETWORK" >/dev/null 2>&1; then
-    if [ "${CRF_FIREWALL:-managed}" = unmanaged ]; then
-      if network_owned "$RUNNER_NETWORK" \
-        && [ "$(docker network inspect --format '{{.Driver}}' "$RUNNER_NETWORK")" = bridge ]; then
+    if firewall_unmanaged; then
+      local actual
+      if actual="$(timeout --kill-after=1 5 docker network inspect --format \
+        '{{.Driver}}|{{index .Labels "net.unraid.ci-runner-farm"}}' "$RUNNER_NETWORK")" \
+        && [ "$actual" = 'bridge|1' ]; then
         return 0
       fi
       err "dedicated runner networking requires an owned Docker bridge: $RUNNER_NETWORK"
@@ -4962,6 +4977,7 @@ cmd_recycle_steps() {
 
   # Preparation may be slow; recheck before retiring the verified old owner.
   crf_storage_start_admit "$name" || { echo '{"ok":false,"error":"storage admission changed; existing runner preserved"}'; return 1; }
+  controller_runner_bridge_ready || { echo '{"ok":false,"error":"runner bridge unavailable; existing runner preserved"}'; return 1; }
   crf_timing_mark recheck
   if ! remove_runner "$name" false "$target_id" "$old_provider"; then
     echo '{"ok":false,"error":"remove or provider cleanup failed; replacement was not started"}'

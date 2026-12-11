@@ -126,6 +126,20 @@ INFO_MODE=valid
     ! grep -qx info "$calls" || fail 'the controller inspected the daemon data root'
     grep -qx run "$effects" || fail 'healthy Core sample skipped creation'
   done
+  for tail in blank oversized nul; do
+    {
+      printf 'v1 %s 2000 20\n' "$now"
+      case "$tail" in
+        blank) printf '\n' ;;
+        oversized) printf '\n%.0s' {1..200} ;;
+        nul) printf '\0' ;;
+      esac
+    } > "$CRF_DOCKER_CAPACITY_FILE"
+    : > "$effects"
+    if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail "bad Core sample tail admitted: $tail"; fi
+    [ ! -s "$effects" ] || fail 'a malformed Core sample reached Docker mutation'
+  done
+  printf 'v1 %s 2000 20\n' "$now" > "$CRF_DOCKER_CAPACITY_FILE"
   WB=999
   : > "$effects"
   if run_owned_github_container 1 > "$tmp/output" 2>&1; then fail 'Core sample bypassed workspace pressure'; fi
