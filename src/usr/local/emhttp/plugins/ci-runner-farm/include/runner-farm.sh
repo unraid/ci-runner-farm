@@ -2503,10 +2503,12 @@ controller_runner_bridge_ready() {
 
 ensure_network() {
   [ "$NETWORK_ISOLATION" = "off" ] && return 0
-  if docker network inspect "$RUNNER_NETWORK" >/dev/null 2>&1; then
+  local -a network=(docker network)
+  if firewall_unmanaged; then network=(timeout --kill-after=1 5 docker network); fi
+  if "${network[@]}" inspect "$RUNNER_NETWORK" >/dev/null 2>&1; then
     if firewall_unmanaged; then
       local actual
-      if actual="$(timeout --kill-after=1 5 docker network inspect --format \
+      if actual="$("${network[@]}" inspect --format \
         '{{.Driver}}|{{index .Labels "net.unraid.ci-runner-farm"}}' "$RUNNER_NETWORK")" \
         && [ "$actual" = 'bridge|1' ]; then
         return 0
@@ -2529,7 +2531,7 @@ ensure_network() {
   # defaults to the plugin-specific 'ci-runner-net'; a foreign network deliberately
   # pointed at by a hand-edited RUNNER_NETWORK is not verified here to preserve
   # upgrade compatibility with pre-label networks — see docs on isolation caveats.)
-  docker network create --driver bridge --label net.unraid.ci-runner-farm=1 "$RUNNER_NETWORK" >/dev/null \
+  "${network[@]}" create --driver bridge --label net.unraid.ci-runner-farm=1 "$RUNNER_NETWORK" >/dev/null \
     || { err "could not create network $RUNNER_NETWORK"; return 1; }
 }
 
