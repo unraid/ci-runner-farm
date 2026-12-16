@@ -808,7 +808,7 @@ controller_slot_needs_retirement() {
     IFS='|' read -r _ _ _ _ _ intent < "$record" || return 1
     [ "$intent" = scale-down ] && return 0
   fi
-  [ "$AUTOSCALE" = true ] && [[ "$index" =~ ^[1-9][0-9]?$ ]] || return 1
+  [ "$GH_SCOPE" = org ] && [ "$AUTOSCALE" = true ] && [[ "$index" =~ ^[1-9][0-9]?$ ]] || return 1
   maximum="$AUTOSCALE_MAX"
   if pool_mode_enabled; then
     pool="$(runner_pool "$slot")" || return 1
@@ -1752,17 +1752,25 @@ autoscale_status() {
   else echo "stopped"; fi
 }
 
-# Called by the native controller under the fleet lock. A stale PID alone
-# cannot prove the autoscaler is alive after a controller restart.
+autoscale_running() {
+  local pid=""
+  read -r pid 2>/dev/null < "$AUTOSCALE_PID" \
+    && pgrep -f '[r]unner-farm.sh autoscale-daemon$' | grep -Fxq "$pid"
+}
+
+# Called by the native controller under the fleet lock when no worker was
+# found. Recheck under the lock before creating a replacement.
 autoscale_ensure() {
   [ "$AUTOSCALE" = true ] || return 0
   runner_starts_allowed || return 1
-  local pid=""
-  if read -r pid 2>/dev/null < "$AUTOSCALE_PID" \
-    && pgrep -f '[r]unner-farm.sh autoscale-daemon$' | grep -Fxq "$pid"; then
-    return 0
-  fi
-  autoscale_start
+  autoscale_running && return 0
+  autoscale_start || return 1
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    autoscale_running && return 0
+    sleep 0.1
+  done
+  return 1
 }
 
 # Run the provider lifecycle watchdog independently of autoscaling. A fixed-size
@@ -3259,7 +3267,12 @@ start_configured_capacity() {
       done
     done < <(pool_records)
   else
-    [ "$AUTOSCALE" = true ] && startn="$AUTOSCALE_MIN"
+    if [ "$AUTOSCALE" = true ]; then
+      startn="$AUTOSCALE_MIN"
+      if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$GH_SCOPE" = org ]; then
+        startn="$(autoscale_floor)"
+      fi
+    fi
     pool_activate default
     for i in $(seq 1 "$startn"); do start_one "$i" || failed=1; done
   fi
@@ -6126,7 +6139,7 @@ case "${1:-status}" in
   history-daemon) recommendation_history_daemon ;;
   autoscale-tick)   with_fleet_lock wait autoscale_tick ;;
   autoscale-start)  autoscale_start ;;
-  autoscale-ensure) with_fleet_lock wait autoscale_ensure ;;
+  autoscale-ensure) autoscale_running || with_fleet_lock wait autoscale_ensure ;;
   autoscale-stop)   autoscale_stop ;;
   autoscale-status) autoscale_status ;;
   lifecycle-daemon) lifecycle_daemon ;;

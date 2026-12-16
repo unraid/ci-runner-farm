@@ -313,6 +313,10 @@ export CRF_JOB_CLEANUP_SCRIPT="$helpers/runner-job-cleanup.sh"
 
 stop_requested && stop_fleet
 
+autoscale_ready() {
+  [ "$(cfg_value AUTOSCALE)" != true ] || engine autoscale-ensure
+}
+
 # Supervise a running fleet. Returns when a stop is requested.
 supervise() {
   local polls=0 managed
@@ -320,7 +324,7 @@ supervise() {
     polls=$((polls + 1))
     [ "$polls" -ge "$LIFECYCLE_CHECK_EVERY" ] || continue
     polls=0
-    if [ "$(cfg_value AUTOSCALE)" = true ] && ! engine autoscale-ensure; then
+    if ! autoscale_ready; then
       state_if_changed "degraded:autoscale daemon is not running"
       continue
     fi
@@ -376,7 +380,11 @@ while :; do
         || printf '%s controller: warning: building %s failed (see above)\n' "$(date -u +%FT%TZ)" "$BUILTIN_IMAGE"
     fi
     if engine start; then
-      state "running"
+      if autoscale_ready; then
+        state "running"
+      else
+        state "degraded:autoscale daemon is not running"
+      fi
       retry_polls="$RETRY_MIN_POLLS"
       supervise
       stop_fleet

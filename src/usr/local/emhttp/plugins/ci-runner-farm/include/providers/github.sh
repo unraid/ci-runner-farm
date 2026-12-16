@@ -1066,7 +1066,11 @@ github_drain_runner() {
     case "$phase" in
       draining) ;;
       retiring|retiring-keep-storage)
-        case "$state" in 'created|false|false|false|0'|'exited|false|false|false|0') ;; *) return 1 ;; esac
+        case "$state" in
+          'created|false|false|false|0'|'exited|false|false|false|0') ;;
+          'dead|false|false|false|0') [ "$intent" = scale-down ] || return 1 ;;
+          *) return 1 ;;
+        esac
         if [ "$phase" = retiring-keep-storage ]; then retirement="$phase"; fi
         ;;
       *) return 1 ;;
@@ -1081,7 +1085,8 @@ github_drain_runner() {
   fi
   if [ "$state" = 'created|false|false|false|0' ]; then
     [ "$registration" = absent ] || return 1
-  elif [ "$state" != 'exited|false|false|false|0' ]; then
+  elif [ "$state" != 'exited|false|false|false|0' ] \
+    && { [ "$intent" != scale-down ] || [ "$state" != 'dead|false|false|false|0' ]; }; then
     [[ "$state" =~ ^running\|true\|false\|false\|[1-9][0-9]*$ ]] || return 75
     [ "$registration" != absent ] || return 75
     if [[ "$base" != /orgs/* || ! "${RUNNER_DRAIN_GROUP_ID:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then

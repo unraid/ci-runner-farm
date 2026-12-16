@@ -86,7 +86,8 @@ case "$3" in
   *runner-name*) if [ ! -e "$TEST_ROOT/old-runner-name" ]; then printf '%s\n' "$TEST_RUNNER"; fi ;;
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" "RUNNER_NAME=$TEST_RUNNER" ;;
   *".State.Status"*)
-    if [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
+    if [ -e "$TEST_ROOT/dead" ]; then echo 'dead|false|false|false|0'
+    elif [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
     elif [ -e "$TEST_ROOT/created" ]; then echo 'created|false|false|false|0'
     else echo 'running|true|false|false|11'; fi ;;
   *) exit 1 ;;
@@ -445,6 +446,10 @@ echo true >"$work/busy"
 touch "$work/worker"
 controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3
 ! controller_slot_needs_retirement ci-runner-build-2 "$TEST_CONTROLLER" github 2
+if GH_SCOPE=repo controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3; then
+  echo 'repository-scoped runner incorrectly marked for live retirement' >&2
+  exit 1
+fi
 expect 1 scale-down "$TEST_MIRROR"
 test ! -s "$work/api.log"
 # These fixtures are used only by the sourced reconciliation and lifecycle paths.
@@ -547,5 +552,22 @@ test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
   reconcile_stale_runners
   reconcile_stale_runners
   test "$(cat "$work/rotation.log")" = "$(printf 'ci-runner-build-4\nci-runner-build-3\nci-runner-build-4')"
+)
+
+# Docker can leave a dead container after the last job. Complete only the
+# verified retirement for the old ID and keep the cache.
+rm -- "$work/removed" "$work/docker.log"
+touch "$work/dead"
+printf '%s\n' "$TEST_SLOT|/orgs/example-org|$TEST_RUNNER|45|draining|scale-down" \
+  >"$work/.controller/drain/$TEST_CONTAINER"
+expect 0 scale-down "$TEST_CONTAINER"
+test "$(cat "$work/docker.log")" = remove
+test ! -e "$work/.controller/drain/$TEST_CONTAINER"
+(
+  export RUNNER_MODE=single AUTOSCALE_MIN=4 AUTOSCALE_MAX=2
+  pool_activate() { return 0; }
+  start_one() { printf '%s\n' "$1" >> "$work/started"; }
+  start_configured_capacity
+  test "$(cat "$work/started")" = "$(printf '1\n2')"
 )
 echo 'github drain: ok'
