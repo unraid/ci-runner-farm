@@ -797,6 +797,26 @@ runner_pool_retired() {
   ! grep -Fxq -- "$pool" <<< "$pools"
 }
 
+# Keep withdrawing a slot once its retirement began, even if the ceiling
+# is raised again. After the exact old container exits, a new slot can take
+# its place using the current profile. Never route the old registration back.
+controller_slot_needs_retirement() {
+  local slot="$1" id="$2" provider="$3" index="$4" pool maximum record intent
+  [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$provider" = github ] || return 1
+  record="$CRF_BOUND_CACHE_ROOT/.controller/drain/$id"
+  if [ -f "$record" ] && [ ! -L "$record" ]; then
+    IFS='|' read -r _ _ _ _ _ intent < "$record" || return 1
+    [ "$intent" = scale-down ] && return 0
+  fi
+  [ "$AUTOSCALE" = true ] && [[ "$index" =~ ^[1-9][0-9]?$ ]] || return 1
+  maximum="$AUTOSCALE_MAX"
+  if pool_mode_enabled; then
+    pool="$(runner_pool "$slot")" || return 1
+    maximum="$(pool_max "$pool")" || return 1
+  fi
+  [[ "$maximum" =~ ^[1-9][0-9]?$ ]] && [ "$index" -gt "$maximum" ]
+}
+
 # Per-container log-once markers for conditions that every tick re-checks.
 # A marker is keyed by the container's immutable ID, so a new container that
 # reuses a slot name is reported again.
@@ -984,6 +1004,7 @@ scale_down_idle() {
     [ "$count" -le "$floor" ] && break
     snapshot="$(managed_runner_snapshot "$c")" || return 1
     IFS='|' read -r id provider role index gen <<< "$snapshot"
+    controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
     if "${provider}_scale_down_eligible" "$c"; then
       log "autoscale: removing idle $c"
       if remove_runner "$c" true "$id" "$provider"; then
@@ -1029,6 +1050,7 @@ reap_dead_runners() {
     [ -n "$c" ] || continue
     snapshot="$(managed_runner_snapshot "$c")" || { failed=1; continue; }
     IFS='|' read -r id provider role index gen <<< "$snapshot"
+    controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
     st="$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" \
       || { err "autoscale: could not inspect state for owned runner $c"; failed=1; continue; }
     health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id" 2>/dev/null)" \
@@ -1526,6 +1548,9 @@ autoscale_tick_steps() {
   if pnpm_recovery_pending; then pnpm_recovery_tick; return $?; fi
   runner_starts_allowed || return 0
   [ "$AUTOSCALE" = "true" ] || return 0
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    controller_cache_binding_matches && github_drain_recover scale-down || return 1
+  fi
   growth_gate_reset
   # Keep a recent CPU usage sample for load-aware placement.
   [ "${CPU_PINNING:-false}" != true ] || crf_cpu_usage_refresh >/dev/null 2>&1 || true
@@ -1803,6 +1828,7 @@ lifecycle_replace() {
     || { err "lifecycle: recycle target is not an owned managed runner"; return 1; }
   IFS='|' read -r _ provider role index gen <<< "$snapshot"
   [ "$role" = runner ] || { err "lifecycle: recycle target is not a runner slot"; return 1; }
+  controller_slot_needs_retirement "$candidate" "${snapshot%%|*}" "$provider" "$index" && return 0
   if [ "$provider" = github ]; then
     github_runner_exited "${snapshot%%|*}" || return 0
   else
@@ -3253,6 +3279,7 @@ start_stopped_managed() {
     [ -n "$c" ] || continue
     snapshot="$(managed_runner_snapshot "$c")" || return 1
     IFS='|' read -r id provider role idx gen <<< "$snapshot"
+    controller_slot_needs_retirement "$c" "$id" "$provider" "$idx" && continue
     st="$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" \
       || { err "could not inspect stopped/running state for owned runner $c"; return 1; }
     [ "$st" = "true" ] && continue
@@ -3512,7 +3539,7 @@ reconcile_stale_runners() {
   # Otherwise a drain waiting for the lock can recreate per-slot files from a
   # token that was cleared/rotated while it waited.
   reload_locked_snapshot || return 1
-  local cur c gen names snapshot id provider role index reason ids=() recycled=false skipped=0
+  local cur c gen names snapshot id provider role index reason ids=() recycled=false skipped=0 scale_attempted=false rc=0
   names="$(managed_names)" || return 1
   for c in $names; do
     [ -n "$c" ] || continue
@@ -3521,6 +3548,20 @@ reconcile_stale_runners() {
     snapshot="$(managed_runner_snapshot "$c")" || { [ "$recycled" = true ] && return 0; return 1; }
     IFS='|' read -r id provider role index gen <<< "$snapshot"
     ids+=("$id")
+    if controller_slot_needs_retirement "$c" "$id" "$provider" "$index"; then
+      # Work on one excess slot per pass. The same owner is retried until its
+      # registration and local worker are both safe to retire.
+      if [ "$scale_attempted" = false ]; then
+        scale_attempted=true
+        rc=0
+        github_drain_runner "$c" scale-down "$id" || rc=$?
+        case "$rc" in
+          0|75) ;;
+          *) reconcile_notice "$id" scale-down err "scale-down of $c is unresolved; preserving the owner for retry"; skipped=1 ;;
+        esac
+      fi
+      continue
+    fi
     # A runner of a removed pool is retired, never recycled. Retirement is not
     # limited to one per pass and a failure does not stop the pass, so it can
     # never hold back the pools that are still configured.
@@ -4885,6 +4926,10 @@ cmd_recycle_steps() {
   snapshot="$(managed_runner_snapshot "$name")" \
     || { echo '{"ok":false,"error":"runner is not an owned managed slot"}'; return 1; }
   IFS='|' read -r target_id old_provider target_role idx old_gen <<< "$snapshot"
+  if controller_slot_needs_retirement "$name" "$target_id" "$old_provider" "$idx"; then
+    echo '{"ok":false,"error":"runner exceeds its live ceiling or is retiring"}'
+    return 1
+  fi
   pool="$(runner_pool "$name")" \
     || { echo '{"ok":false,"error":"runner pool identity is unavailable"}'; return 1; }
   pool_activate "$pool" \

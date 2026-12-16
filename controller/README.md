@@ -85,6 +85,15 @@ leaves them unset, so it keeps the defaults.
 
 Core's broker grant gives the controller the Docker socket, the host network
 and the host PID namespace, but no `/dev/kvm` and a private cgroup namespace.
+For an autoscaling farm, the engine rereads the single-fleet or named-pool
+ceiling on each tick. If a lower ceiling leaves a slot above it, the
+controller uses the existing GitHub drain group to withdraw that one
+registration. It waits for the job to finish before removing the runner.
+Other pools and in-range slots keep working. An already withdrawn runner
+finishes retirement even if the ceiling rises again. The controller can
+then reuse that slot with the current settings. Scale-down keeps the
+retired slot's local cache.
+
 With `CRF_HOST_VIEW=docker`:
 
 - **KVM.** For runners with the `kvm` label, the engine runs a short-lived
