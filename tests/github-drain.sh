@@ -33,6 +33,11 @@ if [ "$1" = rm ]; then
   touch "$TEST_ROOT/removed"
   exit 0
 fi
+if [ "$1" = inspect ] && [ "$2" = -f ] && [[ "$3" == *ci-runner-farm.pool* ]] \
+    && [[ "$4" == ci-runner-build-* ]]; then
+  echo build
+  exit 0
+fi
 if [ "$1" = ps ]; then
   if [ ! -e "$TEST_ROOT/removed" ]; then printf '%s|%s\n' "$TEST_CONTAINER" "$TEST_SLOT"; fi
   exit 0
@@ -81,7 +86,8 @@ case "$3" in
   *runner-name*) if [ ! -e "$TEST_ROOT/old-runner-name" ]; then printf '%s\n' "$TEST_RUNNER"; fi ;;
   *".Config.Env"*) printf '%s\n' "RUNNER_SCOPE=${TEST_SCOPE:-org}" "ORG_NAME=example-org" "REPO_URL=https://github.com/example-org/core" "RUNNER_NAME=$TEST_RUNNER" ;;
   *".State.Status"*)
-    if [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
+    if [ -e "$TEST_ROOT/dead" ]; then echo 'dead|false|false|false|0'
+    elif [ -e "$TEST_ROOT/exited" ]; then echo 'exited|false|false|false|0'
     elif [ -e "$TEST_ROOT/created" ]; then echo 'created|false|false|false|0'
     else echo 'running|true|false|false|11'; fi ;;
   *) exit 1 ;;
@@ -91,7 +97,7 @@ chmod +x "$work/bin/docker"
 
 managed_runner_snapshot() {
   [ "$1" = "$TEST_SLOT" ] || return 1
-  printf '%s|github|runner|1|abc\n' "$TEST_CONTAINER"
+  printf '%s|github|runner|%s|abc\n' "$TEST_CONTAINER" "${TEST_SLOT##*-}"
 }
 provider_stop_owned_runner() {
   [ "$*" = "$TEST_SLOT $TEST_CONTAINER github" ] || return 1
@@ -216,13 +222,13 @@ rm "$work/public"
   provision_preflight() { touch "$work/provisioning"; return 1; }
   github_validate_drain_route() { touch "$work/checked-route"; return 1; }
 
-  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=org CI_PROVIDER=github cmd_start && exit 1
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" GH_SCOPE=org CI_PROVIDER=github cmd_start && exit 1
   test -e "$work/checked-route" && test ! -e "$work/provisioning" || exit 1
   rm -- "$work/checked-route"
-  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=github cmd_start && exit 1
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=github cmd_start && exit 1
   test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
   rm -- "$work/provisioning"
-  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=gitlab cmd_start && exit 1
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=gitlab cmd_start && exit 1
   test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
   rm -- "$work/provisioning"
 )
@@ -282,9 +288,10 @@ unset CRF_BOUND_CACHE_ROOT
 )
 
 expect() {
-  local actual=0
-  github_drain_runner "$TEST_SLOT" || actual=$?
-  [ "$actual" = "$1" ] || { echo "expected drain status $1, got $actual" >&2; exit 1; }
+  local expected="$1" actual=0
+  shift
+  github_drain_runner "$TEST_SLOT" "$@" || actual=$?
+  [ "$actual" = "$expected" ] || { echo "expected drain status $expected, got $actual" >&2; exit 1; }
 }
 
 # Move this exact persistent registration once. Allow the job to finish,
@@ -426,4 +433,141 @@ export TEST_RUNNER=example-ci-runner-1
 expect 75
 expect 0
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
+# A native named pool with a lowered ceiling withdraws only its excess
+# runner. A later increase does not abandon an already withdrawn owner.
+rm -- "$work/docker.log" "$work/removed" "$work/exited" "$work/moved" "$work/absent" "$work/old-runner-name" "$work/legacy-runner"
+legacy_drain_pending() { return 1; }
+export CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work"
+export TEST_SLOT=ci-runner-build-3 TEST_RUNNER=example-ci-runner-build-3-raabbcc
+export AUTOSCALE=true RUNNER_MODE=pools
+export RUNNER_POOLS='v3|build|general-build|unraid,build|2|2|2|1|4|16g|builtin'
+: >"$work/api.log"
+echo true >"$work/busy"
+touch "$work/worker"
+controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3
+! controller_slot_needs_retirement ci-runner-build-2 "$TEST_CONTROLLER" github 2
+if GH_SCOPE=repo controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3; then
+  echo 'repository-scoped runner incorrectly marked for live retirement' >&2
+  exit 1
+fi
+expect 1 scale-down "$TEST_MIRROR"
+test ! -s "$work/api.log"
+# These fixtures are used only by the sourced reconciliation and lifecycle paths.
+# shellcheck disable=SC2329
+(
+  managed_names() { printf '%s\n' "$TEST_SLOT"; }
+  reload_locked_snapshot() { return 0; }
+  github_runner_exited() { touch "$work/unexpected-recycle"; return 1; }
+  recreate_stopped_runner() { touch "$work/unexpected-refill"; return 1; }
+
+  lifecycle_replace "$TEST_SLOT"
+  start_stopped_managed
+  test ! -e "$work/unexpected-recycle"
+  test ! -e "$work/unexpected-refill"
+  reconcile_stale_runners
+)
+test -e "$work/moved"
+test ! -e "$work/docker.log"
+grep -Fqx "$TEST_SLOT|/orgs/example-org|$TEST_RUNNER|45|draining|scale-down" "$work/.controller/drain/$TEST_CONTAINER"
+
+export RUNNER_POOLS='v3|build|general-build|unraid,build|2|2|3|1|4|16g|builtin'
+controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3
+(
+  export RUNNER_MODE=single NAME_PREFIX=ci-runner AUTOSCALE_MAX=4
+  export TEST_SLOT=ci-runner-3
+  printf '%s\n' "$TEST_CONTAINER" > "$RUNDIR/poison-pending.$TEST_SLOT"
+  provider_build_poison_scan() { return 0; }
+  runner_busy() { return 1; }
+  heal_poisoned_runners
+  test ! -e "$RUNDIR/poison-healed.$TEST_SLOT"
+  test ! -e "$work/docker.log"
+)
+(
+  managed_names() { printf '%s\n' "$TEST_SLOT"; }
+  crf_docker_storage_pressure() { return 0; }
+  cmd_prune_completed_docker --pressure
+  test ! -e "$work/docker.log"
+)
+echo false >"$work/busy"
+expect 75 scale-down "$TEST_CONTAINER"
+test ! -e "$work/docker.log"
+rm "$work/worker"
+expect 0 scale-down "$TEST_CONTAINER"
+test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
+test ! -e "$work/.controller/drain/$TEST_CONTAINER"
+! controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3
+
+# Finish an interrupted scale cleanup without consuming other drain records
+# or deleting the now unreferenced slot cache.
+printf '%s\n' "$TEST_SLOT|/orgs/example-org|$TEST_RUNNER|45|retiring-keep-storage|scale-down" \
+  >"$work/.controller/drain/$TEST_CONTAINER"
+printf '%s\n' 'ci-runner-1|/orgs/example-org|example-ci-runner-1|44|draining' \
+  >"$work/.controller/drain/$TEST_MIRROR"
+# A new controller must recover this terminal record before admission
+# can create a replacement after the ceiling was raised.
+# shellcheck disable=SC2329
+(
+  managed_names() { return 0; }
+  pool_tokens_ready() { return 0; }
+  github_validate_drain_route() { return 0; }
+  public_repo_problem() { return 0; }
+  gitlab_assert_no_orphan_manager_configs() { return 0; }
+  provision_preflight() { return 0; }
+  gitlab_cleanup_orphan_sidecars() { return 0; }
+  start_configured_capacity() {
+    test ! -e "$work/.controller/drain/$TEST_CONTAINER" && touch "$work/admitted"
+  }
+  current_count() { echo 0; }
+  recommendation_history_start() { return 0; }
+  autoscale_start() { return 0; }
+  imageupdate_start() { return 0; }
+  cmd_start
+  test -e "$work/admitted"
+)
+test ! -e "$work/.controller/drain/$TEST_CONTAINER"
+test -e "$work/.controller/drain/$TEST_MIRROR"
+test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
+
+# Excess slots wait independently. A busy first slot cannot hold the next
+# one in routing or keep the pool from counting its in-ceiling capacity.
+# shellcheck disable=SC2329
+(
+  export RUNNER_POOLS='v3|build|general-build|unraid,build|2|2|2|1|4|16g|builtin'
+  managed_names() { printf '%s\n' ci-runner-build-3 ci-runner-build-4; }
+  runner_pool() { printf 'build\n'; }
+  managed_runner_snapshot() {
+    case "$1" in
+      ci-runner-build-3) printf '%s|github|runner|3|abc\n' "$TEST_CONTAINER" ;;
+      ci-runner-build-4) printf '%s|github|runner|4|abc\n' "$TEST_CONTROLLER" ;;
+      *) return 1 ;;
+    esac
+  }
+  reload_locked_snapshot() { return 0; }
+  github_drain_runner() {
+    printf '%s\n' "$1" >> "$work/rotation.log"
+    return 75
+  }
+  test "$(pool_start_target build)" = 2
+  reconcile_stale_runners
+  reconcile_stale_runners
+  reconcile_stale_runners
+  test "$(cat "$work/rotation.log")" = "$(printf 'ci-runner-build-4\nci-runner-build-3\nci-runner-build-4')"
+)
+
+# Docker can leave a dead container after the last job. Complete only the
+# verified retirement for the old ID and keep the cache.
+rm -- "$work/removed" "$work/docker.log"
+touch "$work/dead"
+printf '%s\n' "$TEST_SLOT|/orgs/example-org|$TEST_RUNNER|45|draining|scale-down" \
+  >"$work/.controller/drain/$TEST_CONTAINER"
+expect 0 scale-down "$TEST_CONTAINER"
+test "$(cat "$work/docker.log")" = remove
+test ! -e "$work/.controller/drain/$TEST_CONTAINER"
+(
+  export RUNNER_MODE=single AUTOSCALE_MIN=4 AUTOSCALE_MAX=2
+  pool_activate() { return 0; }
+  start_one() { printf '%s\n' "$1" >> "$work/started"; }
+  start_configured_capacity
+  test "$(cat "$work/started")" = "$(printf '1\n2')"
+)
 echo 'github drain: ok'

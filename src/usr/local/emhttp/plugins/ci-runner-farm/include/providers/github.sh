@@ -940,14 +940,19 @@ github_purge_drained_storage() {
 # that exact retired slot. A different container or registration keeps the
 # record pending and prevents a false stopped result.
 github_drain_recover() {
-  local dir path id slot base name runner_id phase containers
+  local requested_intent="${1:-}" dir path id slot base name runner_id phase intent extra containers
   dir="$(github_drain_records_dir)" || return 1
-  containers="$(timeout 10 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}')" || return 1
   for path in "$dir"/*; do
     [ -e "$path" ] || continue
     id="${path##*/}"
     [[ "$id" =~ ^[0-9a-f]{64}$ && -f "$path" && ! -L "$path" ]] || return 1
-    IFS='|' read -r slot base name runner_id phase < "$path" || return 1
+    IFS='|' read -r slot base name runner_id phase intent extra < "$path" || return 1
+    case "${intent:-}" in ''|scale-down) ;; *) return 1 ;; esac
+    [ -z "${extra:-}" ] || return 1
+    [ -z "$requested_intent" ] || [ "$requested_intent" = "$intent" ] || continue
+    if [ -z "${containers+x}" ]; then
+      containers="$(timeout 10 docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}')" || return 1
+    fi
     [[ "$slot" =~ ^ci-runner-([0-9]+|[a-z][a-z0-9-]{0,23}-[0-9]+)$ ]] || return 1
     if grep -q "^$id|" <<< "$containers"; then
       grep -Fxq "$id|$slot" <<< "$containers" || return 1
@@ -1003,17 +1008,23 @@ github_verify_legacy_drain_cache() {
   case "$tmpfs" in ''|'<no value>') return 1 ;; *) return 2 ;; esac
 }
 
-# Run under the fleet lock after replacement workers have stopped. Preserve
-# live and uncertain owners. A stopped container retains the exact name
-# until we have verified the removal of its registration.
+# Run under the fleet lock. For a fleet stop, replacement workers must
+# already be stopped. Live scale-down callers fence replacement of the
+# slot being retired before they enter this path.
 github_drain_runner() {
-  local slot="$1" snapshot id provider parent base name state registration runner_id busy group membership retired_id
-  local record_dir record_path recorded_slot recorded_base recorded_name phase
+  local slot="$1" requested_intent="${2:-}" expected_id="${3:-}"
+  local snapshot id provider parent base name state registration runner_id busy group membership retired_id
+  local record_dir record_path recorded_slot recorded_base recorded_name phase intent extra
   local cache_proof=0 retirement=retiring
   local state_format='{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}'
   snapshot="$(managed_runner_snapshot "$slot")" || return 1
   IFS='|' read -r id provider _ <<< "$snapshot"
   [ "$provider" = github ] || { err "Graceful GitHub Stop cannot drain $provider runner $slot"; return 1; }
+  if [ -n "$requested_intent" ]; then
+    [ "$requested_intent" = scale-down ] && [ "$id" = "$expected_id" ] || return 1
+    controller_cache_binding_matches && controller_verify_cache_owner "$id" "$slot" || return 1
+    retirement=retiring-keep-storage
+  fi
   if legacy_drain_pending; then
     github_verify_legacy_drain_cache "$id" "$slot" || cache_proof=$?
     case "$cache_proof" in
@@ -1045,13 +1056,21 @@ github_drain_runner() {
   record_path="$record_dir/$id"
   [ ! -L "$record_path" ] || return 1
   if [ -f "$record_path" ]; then
-    IFS='|' read -r recorded_slot recorded_base recorded_name runner_id phase < "$record_path" || return 1
+    IFS='|' read -r recorded_slot recorded_base recorded_name runner_id phase intent extra < "$record_path" || return 1
     [ "$recorded_slot|$recorded_base|$recorded_name" = "$slot|$base|$name" ] || return 1
+    [ -z "${extra:-}" ] || return 1
+    case "${intent:-}" in ''|scale-down) ;; *) return 1 ;; esac
+    [ -z "$requested_intent" ] || [ "$requested_intent" = "$intent" ] || return 1
+    if [ "$intent" = scale-down ]; then retirement=retiring-keep-storage; fi
     [[ "$runner_id" = absent || "$runner_id" =~ ^[1-9][0-9]*$ ]] || return 1
     case "$phase" in
       draining) ;;
       retiring|retiring-keep-storage)
-        case "$state" in 'created|false|false|false|0'|'exited|false|false|false|0') ;; *) return 1 ;; esac
+        case "$state" in
+          'created|false|false|false|0'|'exited|false|false|false|0') ;;
+          'dead|false|false|false|0') [ "$intent" = scale-down ] || return 1 ;;
+          *) return 1 ;;
+        esac
         if [ "$phase" = retiring-keep-storage ]; then retirement="$phase"; fi
         ;;
       *) return 1 ;;
@@ -1061,11 +1080,13 @@ github_drain_runner() {
   else
     runner_id="${registration%% *}"
     if [[ "$state" == running* && "$runner_id" == absent ]]; then return 75; fi
-    github_drain_record "$record_path" "$slot|$base|$name|$runner_id|draining" || return 1
+    intent="$requested_intent"
+    github_drain_record "$record_path" "$slot|$base|$name|$runner_id|draining${intent:+|$intent}" || return 1
   fi
   if [ "$state" = 'created|false|false|false|0' ]; then
     [ "$registration" = absent ] || return 1
-  elif [ "$state" != 'exited|false|false|false|0' ]; then
+  elif [ "$state" != 'exited|false|false|false|0' ] \
+    && { [ "$intent" != scale-down ] || [ "$state" != 'dead|false|false|false|0' ]; }; then
     [[ "$state" =~ ^running\|true\|false\|false\|[1-9][0-9]*$ ]] || return 75
     [ "$registration" != absent ] || return 75
     if [[ "$base" != /orgs/* || ! "${RUNNER_DRAIN_GROUP_ID:-}" =~ ^[1-9][0-9]{0,14}$ ]]; then
@@ -1112,7 +1133,7 @@ github_drain_runner() {
     GH_API_NO_CACHE=1 gh_api DELETE "$base/actions/runners/$runner_id" >/dev/null || return 1
     [ "$(github_drain_registration "$base" "$name")" = absent ] || return 1
   fi
-  github_drain_record "$record_path" "$slot|$base|$name|$runner_id|$retirement" || return 1
+  github_drain_record "$record_path" "$slot|$base|$name|$runner_id|$retirement${intent:+|$intent}" || return 1
   timeout 30 docker rm "$id" >/dev/null || return 1
   if [ "$retirement" = retiring ]; then github_purge_drained_storage "$slot" || return 1; fi
   rm -- "$record_path"
