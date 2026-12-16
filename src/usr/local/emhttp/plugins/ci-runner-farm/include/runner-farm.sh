@@ -4641,8 +4641,8 @@ crf_safe_mount_subdir() {
 # files only to jobs explicitly routed to this farm.
 crf_mount_destinations_overlap() {
   local left="$1" right="$2"
-  case "$left" in "$right"|"$right"/*) return 0 ;; esac
-  case "$right" in "$left"|"$left"/*) return 0 ;; esac
+  case "$left" in "$right"|"${right%/}/"*) return 0 ;; esac
+  case "$right" in "$left"|"${left%/}/"*) return 0 ;; esac
   return 1
 }
 
@@ -5487,15 +5487,89 @@ cmd_prune_cache() {
   log "cache pruned ($removed dir(s)) under $root"
 }
 
+# Core mounts the cache root into this controller so the engine can manage
+# its children. That exact bind is not a storage consumer. Keep all other
+# sources and destinations, including a bind that shadows a cache subfolder.
+crf_controller_mount_references() {
+  local id="$1" root="$2" record type source target extra found=false
+  [[ "$id" =~ ^[0-9a-f]{64}$ && "$root" = /* && "$root" != / ]] || return 1
+  [ "$(realpath -e -- "$root")" = "$root" ] || return 1
+  record="$(timeout -k 2 10 docker inspect --format '{{.Id}}|{{index .Config.Labels "net.unraid.plugin.id"}}/{{index .Config.Labels "net.unraid.plugin.workload.id"}}{{range .Mounts}}{{printf "\n%s|%s|%s" .Type .Source .Destination}}{{end}}' "$id")" || return 1
+  [ "${record%%$'\n'*}" = "$id|ci-runner-farm/controller" ] || return 1
+  [ "$record" != "${record#*$'\n'}" ] || return 1
+  while IFS='|' read -r type source target extra; do
+    [[ -n "$type" && "$target" = /* && -z "$extra" ]] || return 1
+    if [[ "$type" = bind && "$source" = "$root" && "$target" = "$root" ]]; then
+      [ "$found" = false ] || return 1
+      found=true
+      continue
+    fi
+    [ -z "$source" ] || printf '%s\n' "$source"
+    printf '%s\n' "$target"
+  done <<< "${record#*$'\n'}"
+  [ "$found" = true ]
+}
+
+# The native controller shares the host PID namespace but has a private mount
+# namespace. Keep host-only mounts and resolve bind aliases of the cache store
+# using filesystem identity and the root within the filesystem.
+crf_native_host_mount_references() {
+  local root="$1" table target device fsroot extra cache_target='' cache_device='' cache_fsroot='' relative
+  local -a devices=() targets=() fsroots=()
+  table="$(findmnt -N 1 -rn -o TARGET,MAJ:MIN,FSROOT)" || return 1
+  while IFS=' ' read -r target device fsroot extra; do
+    [[ "$device" =~ ^[0-9]+:[0-9]+$ && -z "$extra" ]] || return 1
+    printf -v target '%b' "$target"
+    printf -v fsroot '%b' "$fsroot"
+    [[ "$target" = /* && "$fsroot" = /* && "$target$fsroot" != *$'\n'* ]] || return 1
+    printf 'mount|%s\n' "$target"
+    targets+=("$target")
+    devices+=("$device")
+    fsroots+=("$fsroot")
+    case "$root" in
+      "$target"|"${target%/}/"*)
+        if [ "${#target}" -ge "${#cache_target}" ]; then
+          cache_target="$target" cache_device="$device" cache_fsroot="$fsroot"
+        fi ;;
+    esac
+  done <<< "$table"
+  [ -n "$cache_target" ] || return 1
+  relative="${root#"${cache_target%/}"}"
+  cache_fsroot="${cache_fsroot%/}$relative"
+  cache_fsroot="${cache_fsroot:-/}"
+  local i anchor_count=0
+  for i in "${!devices[@]}"; do
+    target="${targets[i]}"
+    if [ "$target" = "$cache_target" ]; then
+      anchor_count=$((anchor_count+1))
+      continue
+    fi
+    [ "${devices[i]}" = "$cache_device" ] || continue
+    fsroot="${fsroots[i]}"
+    case "$cache_fsroot" in
+      "$fsroot"|"${fsroot%/}/"*) printf 'consumer|%s\n' "$root"; continue ;;
+    esac
+    case "$fsroot" in
+      "${cache_fsroot%/}/"*) printf 'consumer|%s%s\n' "$root" "${fsroot#"${cache_fsroot%/}"}" ;;
+    esac
+  done
+  [ "$anchor_count" -eq 1 ]
+}
+
 # Inventory slot Docker stores without changing them. This is only a snapshot:
 # fleet.lock cannot exclude external Docker clients or host mount writers.
 crf_docker_storage_references() {
   local ids id refs mounts daemon canonical excluded="${1:-}"
+  local controller="${CRF_CONTROLLER_CONTAINER_ID:-}" controller_refs=""
   local -a containers=()
   ids="$(docker ps -aq --no-trunc)" || return 1
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     printf '%s' "$id" | grep -qE '^[0-9a-f]{64}$' || return 1
+    if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ] && [ "$id" = "$controller" ]; then
+      controller_refs="$(crf_controller_mount_references "$id" "$CRF_BOUND_CACHE_ROOT")" || return 1
+      continue
+    fi
     [ "$id" != "$excluded" ] || continue
     containers+=("$id")
   done <<< "$ids"
@@ -5513,6 +5587,7 @@ crf_docker_storage_references() {
     canonical="$(realpath -m -- "$id")" || return 1
     printf 'consumer|%s\n' "$canonical"
   done <<< "$refs
+$controller_refs
 $daemon"
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -5521,6 +5596,9 @@ $daemon"
     id="$(printf '%b' "$id")" || return 1
     printf 'mount|%s\n' "$id"
   done <<< "$mounts"
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    crf_native_host_mount_references "$CRF_BOUND_CACHE_ROOT" || return 1
+  fi
 }
 
 # The fleet lock excludes replacement starts. Only completed immutable owners
