@@ -221,13 +221,13 @@ rm "$work/public"
   provision_preflight() { touch "$work/provisioning"; return 1; }
   github_validate_drain_route() { touch "$work/checked-route"; return 1; }
 
-  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=org CI_PROVIDER=github cmd_start && exit 1
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" GH_SCOPE=org CI_PROVIDER=github cmd_start && exit 1
   test -e "$work/checked-route" && test ! -e "$work/provisioning" || exit 1
   rm -- "$work/checked-route"
-  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=github cmd_start && exit 1
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=github cmd_start && exit 1
   test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
   rm -- "$work/provisioning"
-  CRF_BOUND_CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=gitlab cmd_start && exit 1
+  CRF_BOUND_CACHE_ROOT="$work" CACHE_ROOT="$work" GH_SCOPE=repo CI_PROVIDER=gitlab cmd_start && exit 1
   test ! -e "$work/checked-route" && test -e "$work/provisioning" || exit 1
   rm -- "$work/provisioning"
 )
@@ -467,6 +467,22 @@ grep -Fqx "$TEST_SLOT|/orgs/example-org|$TEST_RUNNER|45|draining|scale-down" "$w
 
 export RUNNER_POOLS='v3|build|general-build|unraid,build|2|2|3|1|4|16g|builtin'
 controller_slot_needs_retirement "$TEST_SLOT" "$TEST_CONTAINER" github 3
+(
+  export RUNNER_MODE=single NAME_PREFIX=ci-runner AUTOSCALE_MAX=4
+  export TEST_SLOT=ci-runner-3
+  printf '%s\n' "$TEST_CONTAINER" > "$RUNDIR/poison-pending.$TEST_SLOT"
+  provider_build_poison_scan() { return 0; }
+  runner_busy() { return 1; }
+  heal_poisoned_runners
+  test ! -e "$RUNDIR/poison-healed.$TEST_SLOT"
+  test ! -e "$work/docker.log"
+)
+(
+  managed_names() { printf '%s\n' "$TEST_SLOT"; }
+  crf_docker_storage_pressure() { return 0; }
+  cmd_prune_completed_docker --pressure
+  test ! -e "$work/docker.log"
+)
 echo false >"$work/busy"
 expect 75 scale-down "$TEST_CONTAINER"
 test ! -e "$work/docker.log"
@@ -482,8 +498,54 @@ printf '%s\n' "$TEST_SLOT|/orgs/example-org|$TEST_RUNNER|45|retiring-keep-storag
   >"$work/.controller/drain/$TEST_CONTAINER"
 printf '%s\n' 'ci-runner-1|/orgs/example-org|example-ci-runner-1|44|draining' \
   >"$work/.controller/drain/$TEST_MIRROR"
-github_drain_recover scale-down
+# A new controller must recover this terminal record before admission
+# can create a replacement after the ceiling was raised.
+# shellcheck disable=SC2329
+(
+  managed_names() { return 0; }
+  pool_tokens_ready() { return 0; }
+  github_validate_drain_route() { return 0; }
+  public_repo_problem() { return 0; }
+  gitlab_assert_no_orphan_manager_configs() { return 0; }
+  provision_preflight() { return 0; }
+  gitlab_cleanup_orphan_sidecars() { return 0; }
+  start_configured_capacity() {
+    test ! -e "$work/.controller/drain/$TEST_CONTAINER" && touch "$work/admitted"
+  }
+  current_count() { echo 0; }
+  recommendation_history_start() { return 0; }
+  autoscale_start() { return 0; }
+  imageupdate_start() { return 0; }
+  cmd_start
+  test -e "$work/admitted"
+)
 test ! -e "$work/.controller/drain/$TEST_CONTAINER"
 test -e "$work/.controller/drain/$TEST_MIRROR"
 test "$(cat "$work/docker.log")" = "$(printf 'stop\nremove')"
+
+# Excess slots wait independently. A busy first slot cannot hold the next
+# one in routing or keep the pool from counting its in-ceiling capacity.
+# shellcheck disable=SC2329
+(
+  export RUNNER_POOLS='v3|build|general-build|unraid,build|2|2|2|1|4|16g|builtin'
+  managed_names() { printf '%s\n' ci-runner-build-3 ci-runner-build-4; }
+  runner_pool() { printf 'build\n'; }
+  managed_runner_snapshot() {
+    case "$1" in
+      ci-runner-build-3) printf '%s|github|runner|3|abc\n' "$TEST_CONTAINER" ;;
+      ci-runner-build-4) printf '%s|github|runner|4|abc\n' "$TEST_CONTROLLER" ;;
+      *) return 1 ;;
+    esac
+  }
+  reload_locked_snapshot() { return 0; }
+  github_drain_runner() {
+    printf '%s\n' "$1" >> "$work/rotation.log"
+    return 75
+  }
+  test "$(pool_start_target build)" = 2
+  reconcile_stale_runners
+  reconcile_stale_runners
+  reconcile_stale_runners
+  test "$(cat "$work/rotation.log")" = "$(printf 'ci-runner-build-4\nci-runner-build-3\nci-runner-build-4')"
+)
 echo 'github drain: ok'

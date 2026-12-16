@@ -40,6 +40,7 @@ case "\$1" in
     exit "\$(cat "$work/start-rc" 2>/dev/null || echo 0)" ;;
   lifecycle-status) cat "$work/lifecycle" 2>/dev/null || echo "running (pid 1)" ;;
   lifecycle-start) [ -e "$work/lifecycle-start-fixes" ] && echo "running (pid 2)" >"$work/lifecycle" ;;
+  autoscale-ensure) [ ! -e "$work/autoscale-broken" ]; exit \$? ;;
 esac
 exit 0
 ENGINE
@@ -232,6 +233,16 @@ wait_for "$work/control/state" "degraded:lifecycle daemon is not running"
 [ "$(count stop-drained)" = 0 ] || fail "a missing daemon stopped runners"
 touch "$work/lifecycle-start-fixes"
 wait_for "$work/control/state" running
+terminate
+
+reset
+config 'CI_PROVIDER="github"' 'AUTOSCALE="true"'
+touch "$work/autoscale-broken"
+launch
+wait_for "$work/control/state" "degraded:autoscale daemon is not running"
+rm -- "$work/autoscale-broken"
+wait_for "$work/control/state" running
+[ "$(count start)" = 1 ] || fail "restarted the farm to recover autoscaling"
 terminate
 
 # 5.

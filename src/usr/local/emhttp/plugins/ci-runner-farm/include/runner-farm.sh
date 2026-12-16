@@ -1152,6 +1152,7 @@ heal_poisoned_runners() {
     fi
     IFS='|' read -r id provider role index gen <<< "$snapshot"
     [ "$provider" = github ] || { rm -f "$f"; continue; }
+    controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
     if [ "$flagged_id" != "$id" ]; then
       log "selfheal: dropping poison flag for $c (container replaced since detection)"
       rm -f "$f"; continue
@@ -1749,6 +1750,19 @@ autoscale_status() {
   if [ -f "$AUTOSCALE_PID" ] && kill -0 "$(cat "$AUTOSCALE_PID" 2>/dev/null)" 2>/dev/null; then
     echo "running (pid $(cat "$AUTOSCALE_PID"))"
   else echo "stopped"; fi
+}
+
+# Called by the native controller under the fleet lock. A stale PID alone
+# cannot prove the autoscaler is alive after a controller restart.
+autoscale_ensure() {
+  [ "$AUTOSCALE" = true ] || return 0
+  runner_starts_allowed || return 1
+  local pid=""
+  if read -r pid 2>/dev/null < "$AUTOSCALE_PID" \
+    && pgrep -f '[r]unner-farm.sh autoscale-daemon$' | grep -Fxq "$pid"; then
+    return 0
+  fi
+  autoscale_start
 }
 
 # Run the provider lifecycle watchdog independently of autoscaling. A fixed-size
@@ -3155,7 +3169,7 @@ start_one() {
 # Logs cannot prove idle. Unknown/paused/starting owners retain their exact slots
 # and suppress growth. This target calculation never removes a runner.
 pool_start_target() {
-  local pool="$1" maximum minimum warm names c observed_pool snapshot id idx state processes counts listeners workers
+  local pool="$1" maximum minimum warm names c observed_pool snapshot id provider idx state processes counts listeners workers
   local busy=0 highest=0 unknown=false target
   maximum="$(pool_max "$pool")" || return 1
   minimum="$(pool_min "$pool")" || return 1
@@ -3167,7 +3181,8 @@ pool_start_target() {
     observed_pool="$(runner_pool "$c")" || return 1
     [ "$observed_pool" = "$pool" ] || continue
     snapshot="$(managed_runner_snapshot "$c")" || return 1
-    IFS='|' read -r id _ _ idx _ <<< "$snapshot"
+    IFS='|' read -r id provider _ idx _ <<< "$snapshot"
+    controller_slot_needs_retirement "$c" "$id" "$provider" "$idx" && continue
     [ "$idx" -le "$maximum" ] || return 1
     [ "$idx" -le "$highest" ] || highest="$idx"
     state="$(docker inspect --format '{{.State.Status}}|{{.State.Paused}}' "$id")" || return 1
@@ -3539,7 +3554,11 @@ reconcile_stale_runners() {
   # Otherwise a drain waiting for the lock can recreate per-slot files from a
   # token that was cleared/rotated while it waited.
   reload_locked_snapshot || return 1
-  local cur c gen names snapshot id provider role index reason ids=() recycled=false skipped=0 scale_attempted=false rc=0
+  local cur c gen names snapshot id provider role index reason ids=() recycled=false recycle_failed=false skipped=0 rc=0
+  local scale_cursor="" scale_after=false scale_first="" scale_next="" scale_slot scale_id
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    read -r scale_cursor 2>/dev/null < "$RUNDIR/scale-down.cursor" || scale_cursor=""
+  fi
   names="$(managed_names)" || return 1
   for c in $names; do
     [ -n "$c" ] || continue
@@ -3548,20 +3567,17 @@ reconcile_stale_runners() {
     snapshot="$(managed_runner_snapshot "$c")" || { [ "$recycled" = true ] && return 0; return 1; }
     IFS='|' read -r id provider role index gen <<< "$snapshot"
     ids+=("$id")
+    [ "$c" != "$scale_cursor" ] || scale_after=true
     if controller_slot_needs_retirement "$c" "$id" "$provider" "$index"; then
-      # Work on one excess slot per pass. The same owner is retried until its
-      # registration and local worker are both safe to retire.
-      if [ "$scale_attempted" = false ]; then
-        scale_attempted=true
-        rc=0
-        github_drain_runner "$c" scale-down "$id" || rc=$?
-        case "$rc" in
-          0|75) ;;
-          *) reconcile_notice "$id" scale-down err "scale-down of $c is unresolved; preserving the owner for retry"; skipped=1 ;;
-        esac
+      # Rotate in managed-slot order so a busy or unreachable slot cannot
+      # keep later slots from leaving routing.
+      [ -n "$scale_first" ] || scale_first="$c|$id"
+      if [ "$scale_after" = true ] && [ "$c" != "$scale_cursor" ] && [ -z "$scale_next" ]; then
+        scale_next="$c|$id"
       fi
       continue
     fi
+    [ "$recycle_failed" = false ] || continue
     # A runner of a removed pool is retired, never recycled. Retirement is not
     # limited to one per pass and a failure does not stop the pass, so it can
     # never hold back the pools that are still configured.
@@ -3601,11 +3617,25 @@ reconcile_stale_runners() {
         log "reconcile: $c was removed but its replacement failed to start — fleet is down one runner"
         echo "$c" >> "$RUNDIR/reconcile.shrink"
       fi
-      return 1
+      # Still give an excess slot its retirement attempt. A failed recycle
+      # must not prevent progress on independent retiring slots.
+      if [ -z "${CRF_BOUND_CACHE_ROOT:-}" ]; then return 1; fi
+      recycle_failed=true
+      continue
     fi
     recycled=true                                     # one per pass; the drain/tick loop re-invokes
   done
+  if [ -n "$scale_first" ]; then
+    IFS='|' read -r scale_slot scale_id <<< "${scale_next:-$scale_first}"
+    printf '%s\n' "$scale_slot" > "$RUNDIR/scale-down.cursor" || return 1
+    github_drain_runner "$scale_slot" scale-down "$scale_id" || rc=$?
+    case "$rc" in
+      0|75) reconcile_notice_clear "$scale_id" scale-down ;;
+      *) reconcile_notice "$scale_id" scale-down err "scale-down of $scale_slot is unresolved; preserving the owner for retry"; skipped=1 ;;
+    esac
+  fi
   reconcile_notice_prune ${ids[@]+"${ids[@]}"}
+  [ "$recycle_failed" = false ] || return 1
   # 2: the pass finished, but at least one runner was skipped because its
   # config could not be worked out. A tick still grows the fleet; the Apply
   # drain stops, because that runner can never migrate.
@@ -3756,6 +3786,9 @@ cmd_start() {
   existing_managed="$(managed_names)" \
     || { err "could not enumerate the existing managed fleet"; return 1; }
   controller_verify_runner_storage "$existing_managed" || return 1
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    controller_cache_binding_matches && github_drain_recover scale-down || return 1
+  fi
   if [ "$NETWORK_ISOLATION" = strict ] && [ -n "$existing_managed" ]; then
     provision_base || return 1
     firewall_prepare_replacement || return 1
@@ -4371,6 +4404,7 @@ cmd_scale() {
       [ "$current" -le "$target" ] && break
       snapshot="$(managed_runner_snapshot "$c")" || { failed=1; break; }
       IFS='|' read -r id provider role index gen <<< "$snapshot"
+      controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
       if remove_runner "$c" true "$id" "$provider"; then
         log "removed $c"
       else
@@ -5494,6 +5528,7 @@ cmd_prune_completed_docker() {
     snapshot="$(managed_runner_snapshot "$c")" || return 1
     IFS='|' read -r id provider role index gen <<< "$snapshot"
     [ "$provider" = github ] || continue
+    controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
     state="$(docker inspect --format '{{.State.Status}}|{{.State.Running}}|{{.State.Restarting}}|{{.State.Pid}}|{{.HostConfig.RestartPolicy.Name}}' "$id")" || return 1
     case "$state" in exited\|false\|false\|0\|no|dead\|false\|false\|0\|no) ;; *) continue ;; esac
     # A runner of a removed pool has no pool settings to resolve its store
@@ -6091,6 +6126,7 @@ case "${1:-status}" in
   history-daemon) recommendation_history_daemon ;;
   autoscale-tick)   with_fleet_lock wait autoscale_tick ;;
   autoscale-start)  autoscale_start ;;
+  autoscale-ensure) with_fleet_lock wait autoscale_ensure ;;
   autoscale-stop)   autoscale_stop ;;
   autoscale-status) autoscale_status ;;
   lifecycle-daemon) lifecycle_daemon ;;
