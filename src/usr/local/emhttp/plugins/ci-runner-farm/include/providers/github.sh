@@ -676,8 +676,132 @@ github_autoscale_counts() {
   idle=$((cur - busy))
 }
 
+github_multi_repo_autoscale() {
+  [ "$CI_PROVIDER" = github ] && [ "$GH_SCOPE" = repo ] && ! pool_mode_enabled \
+    && [[ "$GH_REPOS" =~ [^[:space:]]+[[:space:]]+[^[:space:]] ]]
+}
+
+# Emit run IDs or compatible queued job IDs. Parse each page separately and
+# reject truncated inventories instead of treating a missing page as zero.
+github_demand_ids() {
+  local path="$1" key="$2" page=1 url result total seen=0
+  local labels="self-hosted,linux,$RUNNER_LABELS"
+  case "$(uname -m)" in x86_64) labels+=,x64 ;; aarch64|arm64) labels+=,arm64 ;; esac
+  while [ "$page" -le "$GITHUB_LIST_PAGE_LIMIT" ] && [ "$SECONDS" -lt "$demand_deadline" ]; do
+    url="$path"
+    [ "$page" = 1 ] || url+="&page=$page"
+    result="$(gh_api GET "$url" | php -r '
+      $data = json_decode(stream_get_contents(STDIN));
+      $key = $argv[1];
+      $rows = $data->$key ?? null;
+      $total = $data->total_count ?? null;
+      if (!is_int($total) || $total < 0 || !is_array($rows)) exit(1);
+      echo $total, " ", count($rows), "\n";
+      $labels = array_map("trim", explode(",", strtolower($argv[2])));
+      foreach ($rows as $row) {
+        if (!is_int($row->id ?? null) || $row->id < 1) exit(1);
+        if ($key === "jobs") {
+          if (!is_string($row->status ?? null)) exit(1);
+          if ($row->status !== "queued") continue;
+          if (!is_array($row->labels ?? null)) exit(1);
+          if (!$row->labels || array_diff(array_map("strtolower", $row->labels), $labels)) continue;
+        }
+        echo $row->id, "\n";
+      }
+    ' -- "$key" "$labels")" || return 1
+    local size
+    read -r total size <<< "$result"
+    if [[ "$result" == *$'\n'* ]]; then printf '%s\n' "${result#*$'\n'}"; fi
+    seen=$((seen + size))
+    [ "$seen" -ne "$total" ] || return 0
+    [ "$size" = 100 ] && [ "$seen" -lt "$total" ] || return 1
+    page=$((page + 1))
+  done
+  return 1
+}
+
+# One observation per evaluation, outside fleet.lock. A workflow can move
+# between lists while we poll, and a running matrix can still have queued jobs.
+github_collect_demand() {
+  local GH_API_BACKGROUND=1 repo status runs run jobs job
+  local -A visited=() counted=()
+  [ -n "$ACCESS_TOKEN" ] && gh_rate_allows_background || return 1
+  for repo in $GH_REPOS; do
+    [[ "$repo" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]] || return 1
+    [ -z "${repo_demand[$repo]:-}" ] || return 1
+    repo_demand[$repo]=0
+    for status in queued in_progress; do
+      runs="$(github_demand_ids "/repos/$repo/actions/runs?status=$status&per_page=100" workflow_runs)" || return 1
+      for run in $runs; do
+        [ -z "${visited[$repo/$run]:-}" ] || continue
+        visited[$repo/$run]=1
+        jobs="$(github_demand_ids "/repos/$repo/actions/runs/$run/jobs?per_page=100" jobs)" || return 1
+        for job in $jobs; do
+          [ -z "${counted[$repo/$job]:-}" ] || continue
+          counted[$repo/$job]=1
+          repo_demand[$repo]=$((repo_demand[$repo] + 1))
+        done
+      done
+    done
+  done
+}
+
+# Reserve matching idle and starting slots before selecting any donors.
+github_plan_assignments() {
+  local names slot snapshot id provider repo state base
+  local -A idle_repos=()
+  local previous="" first=""
+  [ "${demand_ready:-false}" = true ] && [ "$demand_repos" = "$GH_REPOS" ] &&
+    [ "$demand_labels" = "$RUNNER_LABELS" ] && [ "$SECONDS" -lt "$demand_deadline" ] || return 1
+  names="$(managed_names)" || return 1
+  for slot in $names; do
+    snapshot="$(managed_runner_snapshot "$slot")" || return 1
+    IFS='|' read -r id provider _ <<< "$snapshot"
+    [ "$provider" = github ] || return 1
+    base="$(github_drain_runner_base "$id")" || return 1
+    repo="${base#/repos/}"
+    [ -n "${repo_demand[$repo]:-}" ] || return 1
+    state="$(github_runner_state "$id")"
+    if [ "$state" = starting ] && [ "${repo_demand[$repo]}" -gt 0 ]; then
+      repo_demand[$repo]=$((repo_demand[$repo] - 1))
+    elif [ "$state" = idle ]; then
+      idle_repos[$slot]="$repo"
+    fi
+  done
+  [ "$SECONDS" -lt "$demand_deadline" ] || return 1
+  # Only idle slots can move. Account for starting capacity first, then
+  # rotate through surplus slots so one rejected withdrawal cannot starve others.
+  if [ -f "$RUNDIR/github-last-donor" ]; then read -r previous < "$RUNDIR/github-last-donor"; fi
+  for slot in $(printf '%s\n' "$names" | sort); do
+    repo="${idle_repos[$slot]:-}"
+    [ -n "$repo" ] || continue
+    if [ "${repo_demand[$repo]}" -gt 0 ]; then
+      repo_demand[$repo]=$((repo_demand[$repo] - 1))
+      continue
+    fi
+    repo_surplus[$slot]=1
+    [ -n "$first" ] || first="$slot"
+    if [ -z "$repo_donor" ] && [[ "$slot" > "$previous" ]]; then repo_donor="$slot"; fi
+  done
+  [ -n "$repo_donor" ] || repo_donor="$first"
+  for repo in $GH_REPOS; do
+    while [ "${repo_demand[$repo]}" -gt 0 ] && [ "${#repo_targets[@]}" -lt "$AUTOSCALE_MAX" ]; do
+      repo_targets+=("$repo")
+      repo_demand[$repo]=$((repo_demand[$repo] - 1))
+    done
+  done
+}
+
+github_reassign_idle() {
+  local slot="$1" github_target_repo="$2" withdraw_repo=true
+  printf '%s\n' "$slot" > "$RUNDIR/github-last-donor" || return 1
+  log "autoscale: reassigning idle $slot to $github_target_repo"
+  cmd_recycle "$slot" >/dev/null
+}
+
 github_repo_for_index() {
   local idx="$1"
+  if [ -n "${github_target_repo:-}" ]; then echo "$github_target_repo"; return; fi
   # shellcheck disable=SC2206  # GH_REPOS is deliberately space-separated.
   local arr=($GH_REPOS); local n=${#arr[@]}
   [ "$n" -eq 0 ] && { echo ""; return; }
@@ -1112,15 +1236,7 @@ github_drain_runner() {
       *) return 1 ;;
     esac
     [ "$(github_drain_registration "$base" "$name")" = "$runner_id idle" ] || return 75
-    if ! timeout 10 docker top "$id" -eo pid,comm | awk '
-      NR==1 { if ($1 != "PID" || $2 != "COMMAND") bad=1; next }
-      NF < 2 || $1 !~ /^[0-9]+$/ { bad=1; next }
-      $2 == "Runner.Listener" { listeners++ }
-      $2 == "Runner.Worker" { workers++ }
-      END { exit(bad || listeners != 1 || workers != 0) }
-    '; then
-      return 75
-    fi
+    github_listener_idle "$id" || return 75
     provider_stop_owned_runner "$slot" "$id" github || return 1
     [ "$(timeout 10 docker inspect --format "$state_format" "$id")" = 'exited|false|false|false|0' ] || return 1
   fi
@@ -1164,12 +1280,12 @@ github_replacement_preflight() {
 # paged liveness inventory, so a removal never reads the whole runner list;
 # github_reap_stale_registrations deletes any that inventory has not seen yet.
 github_deregister_runner_api() {
-  local c="$1" rname="${2:-}" idx repo base runners own listed id name
+  local c="$1" rname="${2:-}" idx repo base="${3:-}" runners own listed id name
   [ -n "$ACCESS_TOKEN" ] && [ -n "$c" ] || return 0
   [ -n "$rname" ] || rname="$(host)-${c}"
   if [ "$GH_SCOPE" = "org" ]; then
     base="/orgs/${GH_OWNER}"
-  else
+  elif [ -z "$base" ]; then
     idx="${c##*-}"; repo="$(github_repo_for_index "$idx")"
     [ -n "$repo" ] || return 0
     base="/repos/${repo}"
@@ -1823,17 +1939,65 @@ github_start_one_steps() {
   return "$rc"
 }
 
+github_listener_idle() {
+  local id="$1"
+  timeout 10 docker top "$id" -eo pid,comm | awk '
+      NR==1 { if ($1 != "PID" || $2 != "COMMAND") bad=1; next }
+      NF < 2 || $1 !~ /^[0-9]+$/ { bad=1; next }
+      $2 == "Runner.Listener" { listeners++ }
+      $2 == "Runner.Worker" { workers++ }
+      END { exit(bad || listeners != 1 || workers != 0) }
+    '
+}
+
 github_remove_runner() {
   local c="$1" purge="${2:-true}" failed=0
-  # GitHub rejects DELETE for an online/busy runner. Stop/remove first so its
-  # listener is offline, then delete the now-offline registration host-side.
-  # A failed stop/remove can leave the listener accepting or executing work.
-  # Never deregister it remotely or delete its Docker root underneath it.
-  local rname
-  rname="$(github_runner_registration_name "$c")"
+  local rname base="" id="${CRF_REMOVE_ID:-$c}" registration withdrawn=false
+  local marker="$RUNDIR/github-withdraw.$id"
+  if [ "$GH_SCOPE" = repo ]; then
+    base="$(github_drain_runner_base "$id")" || base=""
+  fi
+  if [ "${withdraw_repo:-false}" != false ]; then
+    # Bind routing changes to the immutable owner. Never guess a legacy name
+    # after a failed inspect, or stop a listener still eligible for new jobs.
+    [ -n "$base" ] && [ "$base" != "/repos/${github_target_repo:-}" ] || return 1
+    rname="$(timeout 10 docker inspect -f "{{ index .Config.Labels \"$GITHUB_RUNNER_NAME_LABEL\" }}" "$id")" || return 1
+    github_registration_of_slot "$c" "$rname" || return 1
+    registration="$(github_drain_registration "$base" "$rname")" || return 1
+    if [ "$registration" = absent ]; then
+      grep -Fxq "$base|$rname" "$marker" 2>/dev/null || return 1
+    elif [ "$withdraw_repo" = recover ]; then
+      # The original registration still exists. Re-evaluate current demand
+      # before trying another withdrawal.
+      rm -f "$marker"
+      return 1
+    else
+      # 75 means no mutation occurred and scale-down may try another slot.
+      [[ "$registration" =~ ^[0-9]+[[:space:]]idle$ ]] && github_listener_idle "$id" || return 75
+      if [ -n "${github_target_repo:-}" ]; then [ "$SECONDS" -lt "$demand_deadline" ] || return 1; fi
+      # Record intent before DELETE. If its response or the confirming GET
+      # is lost, the reaper retries only after confirming absence and no work.
+      printf '%s|%s\n' "$base" "$rname" > "$marker" || return 1
+      if ! GH_API_NO_CACHE=1 gh_api DELETE "$base/actions/runners/${registration%% *}" >/dev/null; then
+        local current
+        current="$(github_drain_registration "$base" "$rname")" || return 1
+        [ "${current%% *}" = "${registration%% *}" ] || return 1
+        rm -f "$marker"
+        return 75
+      fi
+      [ "$(github_drain_registration "$base" "$rname")" = absent ] || return 1
+    fi
+    github_runner_exited "$id" || github_listener_idle "$id" || return 1
+    withdrawn=true
+  else
+    rname="$(github_runner_registration_name "$c")"
+  fi
   provider_stop_remove_container "$c" || return 1
+  rm -f "$marker"
   crf_timing_mark rm
-  github_deregister_runner_api "$c" "$rname" || failed=1
+  if [ "$withdrawn" = false ]; then
+    github_deregister_runner_api "$c" "$rname" "$base" || failed=1
+  fi
   crf_timing_mark deregister
   if [ "$purge" = true ]; then
     github_purge_runner_storage "$c" || failed=1
