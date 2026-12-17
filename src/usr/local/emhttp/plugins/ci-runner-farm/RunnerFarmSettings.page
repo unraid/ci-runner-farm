@@ -206,7 +206,7 @@ _(Target repos)_:
 : <input type="text" name="GH_REPOS" value="<?=crf_g($cfg,'GH_REPOS','unraid/repo-a unraid/repo-b')?>">
 
 :crf_repos_plug:
-> Space-separated owner/repo list, used when scope is repo. Runners are spread across these repos round-robin.
+> Space-separated owner/repo list, used when scope is repo. With autoscaling and no named pools, compatible queued jobs guide placement across repositories. Slots otherwise use round-robin placement.
 :end
 
 _(Runner group)_:

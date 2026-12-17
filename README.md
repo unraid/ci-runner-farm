@@ -624,6 +624,23 @@ recreated for the new provider.
 The Fleet tab may therefore briefly show both providers during the transition;
 ordinary steady state still has one active provider.
 
+With GitHub repository scope, multiple target repositories and no named pools,
+each autoscale check reads queued jobs in queued and in-progress workflow runs.
+It matches all required labels against the farm's default and configured labels.
+This includes parallel matrix jobs. The Fleet tab still shows workflow run counts.
+
+The controller reserves idle and starting slots for their own repository's jobs,
+then assigns new slots to unmet demand. At the maximum, or if host pressure
+blocks growth, it can move one surplus idle slot per check. It asks GitHub
+to remove the old registration before stopping the listener. If GitHub
+rejects removal, the controller leaves the runner in place. Surplus idle
+slots remain eligible for normal scale-down.
+
+This requires Actions read access on all targets and adds API requests per
+active run. If a scan fails, exceeds 60 seconds or reaches the API reserve,
+the controller uses the idle buffer and round-robin placement for that check.
+It never reuses a previous check's job counts.
+
 Alongside reaping dead or deregistered slots, the autoscale tick also
 self-heals build-poisoned GitHub DinD slots. If a slot's nested Docker daemon
 crashes mid-build, its persistent buildkit store can be left with dangling
@@ -781,8 +798,8 @@ autoscale state on the Fleet tab and in `status`. While autoscale is on and
 the kernel exposes pressure stall information, the same places also show host
 CPU, memory and IO pressure (avg10), whether or not the gate is on. The settings are read on
 every check and do not change the configuration fingerprint, so turning them
-on or off recreates no runners. Single-layout autoscale also adds the fresh
-provider queue depth to its growth target; each host reads the same queue, so
+on or off recreates no runners. Outside multi-repository GitHub mode, single-layout autoscale also adds
+the fresh provider queue depth to its growth target; each host reads the same queue, so
 several hosts can grow for the same jobs, and the surplus idle runners are
 removed by the normal scale-down: `AUTOSCALE_STEP` idle runners per
 `AUTOSCALE_IDLE_GRACE` checks while more than `AUTOSCALE_MIN_IDLE +

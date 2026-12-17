@@ -43,7 +43,10 @@ group with selected repository access and an empty repository list. The
 controller verifies this policy before moving each live runner. Use an
 organization-scoped GitHub App with write access to self-hosted runners.
 Both ephemeral and persistent organization runners can use this group.
-Repository-scoped runners must exit before the controller can remove them.
+During graceful Stop, repository-scoped runners must exit before the
+controller can remove them. Multi-repository autoscaling separately withdraws
+an idle registration from GitHub and verifies its absence and local worker
+state before stopping the listener.
 The Stop request also fences creation and restart of any runner while the
 controller waits for the fleet lock. For organization runners, Start checks
 that the configured drain group currently has no repository access.
