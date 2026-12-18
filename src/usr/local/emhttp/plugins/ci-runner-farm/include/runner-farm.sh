@@ -5514,7 +5514,7 @@ crf_controller_mount_references() {
 # namespace. Keep host-only mounts and resolve bind aliases of the cache store
 # using filesystem identity and the root within the filesystem.
 crf_native_host_mount_references() {
-  local root="$1" table target device fsroot extra cache_target='' relative backing_target backing_path
+  local root="$1" bind_mounts="${2:-}" table target device fsroot extra cache_target='' relative backing_target backing_path
   local i j cache_index='' anchor_count=0
   local -a devices=() targets=() fsroots=() nested=()
   table="$(findmnt -N 1 -rn -o TARGET,MAJ:MIN,FSROOT)" || return 1
@@ -5541,6 +5541,11 @@ crf_native_host_mount_references() {
     esac
   done <<< "$table"
   [ "$anchor_count" -eq 1 ] || return 1
+  while IFS='|' read -r device fsroot; do
+    [ -n "$device" ] || continue
+    devices+=("$device")
+    fsroots+=("$fsroot")
+  done <<< "$bind_mounts"
   # A workspace parent can be a mount on a separate filesystem. Project
   # aliases into it too, using its own device and filesystem-relative root.
   for i in "$cache_index" "${nested[@]}"; do
@@ -5565,12 +5570,35 @@ crf_native_host_mount_references() {
   done
 }
 
+# Docker can report a bind source as a symlink that the controller cannot
+# resolve. The active bind's filesystem root identifies its actual source.
+crf_native_docker_bind_mounts() {
+  local pids pid table device fsroot extra
+  local format='{{if .Mounts}}{{.State.Pid}}{{else}}0{{end}}'
+  [ "$#" -gt 0 ] || return 0
+  pids="$(docker inspect --format "$format" "$@")" || return 1
+  while IFS= read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    [ "$pid" != 0 ] || continue
+    # Read the whole table because a mount destination can itself have a
+    # symlinked parent inside the container.
+    table="$(findmnt -N "$pid" -rn -o MAJ:MIN,FSROOT)" || return 1
+    while IFS=' ' read -r device fsroot extra; do
+      [[ "$device" =~ ^[0-9]+:[0-9]+$ && -z "$extra" ]] || return 1
+      printf -v fsroot '%b' "$fsroot"
+      [[ "$fsroot" = /* && "$fsroot" != *$'\n'* ]] || return 1
+      printf '%s|%s\n' "$device" "$fsroot"
+    done <<< "$table"
+  done <<< "$pids"
+  [ "$(docker inspect --format "$format" "$@")" = "$pids" ]
+}
+
 # Inventory slot Docker stores without changing them. This is only a snapshot:
 # fleet.lock cannot exclude external Docker clients or host mount writers.
 crf_docker_storage_references() {
-  local ids id refs mounts daemon canonical excluded="${1:-}"
+  local ids id refs mounts daemon canonical bind_mounts excluded="${1:-}"
   local controller="${CRF_CONTROLLER_CONTAINER_ID:-}" controller_refs=""
-  local -a containers=() paths=() resolved=()
+  local -a containers=()
   ids="$(docker ps -aq --no-trunc)" || return 1
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -5593,22 +5621,11 @@ crf_docker_storage_references() {
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     case "$id" in /*) ;; *) return 1 ;; esac
-    paths+=("$id")
+    canonical="$(realpath -m -- "$id")" || return 1
+    printf 'consumer|%s\n' "$canonical"
   done <<< "$refs
 $controller_refs
 $daemon"
-  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
-    # Docker reports the requested bind source, which may be a symlink visible
-    # only on the host. Resolve sources relative to the host's root.
-    canonical="$(timeout -k 2 10 chroot /proc/1/root /usr/bin/realpath -m -- "${paths[@]}")" || return 1
-  else
-    canonical="$(realpath -m -- "${paths[@]}")" || return 1
-  fi
-  mapfile -t resolved <<< "$canonical"
-  [ "${#resolved[@]}" -eq "${#paths[@]}" ] || return 1
-  for id in "${resolved[@]}"; do
-    case "$id" in /*) printf 'consumer|%s\n' "$id" ;; *) return 1 ;; esac
-  done
   # Preserve the literal controller destinations as well. A destination is
   # inside the workload and can shadow a cache child at that path.
   while IFS= read -r id; do
@@ -5622,7 +5639,8 @@ $daemon"
     printf 'mount|%s\n' "$id"
   done <<< "$mounts"
   if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
-    crf_native_host_mount_references "$CRF_BOUND_CACHE_ROOT" || return 1
+    bind_mounts="$(crf_native_docker_bind_mounts "${containers[@]}")" || return 1
+    crf_native_host_mount_references "$CRF_BOUND_CACHE_ROOT" "$bind_mounts" || return 1
   fi
 }
 

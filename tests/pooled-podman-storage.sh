@@ -57,7 +57,11 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
                 if [ -n "$extra_mount" ]; then printf '%s\n' "$extra_mount"; fi ;;
               *) printf '%s\n' "$CACHE_ROOT" ;;
             esac ;;
-          "$other") printf '%s\n' "$foreign_mount" ;;
+          "$other")
+            case "$3" in
+              *State.Pid*) printf '%s\n' 2401 ;;
+              *) printf '%s\n' "$foreign_mount" ;;
+            esac ;;
           *) return 1 ;;
         esac ;;
       'info --format') printf '%s\n' /var/lib/docker ;;
@@ -69,21 +73,16 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
     shift 3
     "$@"
   }
-  chroot() {
-    [ "$1 $2 $3 $4" = '/proc/1/root /usr/bin/realpath -m --' ] || return 1
-    [ "$docker_host_inventory" = available ] || return 1
-    shift 4
-    for bind; do
-      if [ "$bind" = /unseen-docker-source ]; then
-        printf '%s\n' "$slot/podman-root"
-      else
-        realpath -m -- "$bind"
-      fi
-    done
-  }
   findmnt() {
     case "$*" in
       '-rn -o TARGET') printf '%s\n' / "$child_mount" ;;
+      '-N 2401 -rn -o MAJ:MIN,FSROOT')
+        [ "$docker_host_inventory" = available ] || return 1
+        if [ "$foreign_mount" = /unseen-docker-source ]; then
+          printf '1:11 /subvolume/native-cache/work/ci-runner-1/podman-root\n'
+        else
+          printf '1:13 /\n'
+        fi ;;
       '-N 1 -rn -o TARGET,MAJ:MIN,FSROOT')
         [ "$host_mount_table" = available ] || return 1
         printf '/ 1:10 /\n%s 1:11 /subvolume\n' "$tmp"
