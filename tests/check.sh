@@ -38,6 +38,7 @@ bash tests/boot-log.sh
 bash tests/editorconfig.sh
 bash tests/runner-pools.sh
 bash tests/autoscale-queue.sh
+bash tests/github-repo-demand.sh
 bash tests/imageupdate-drift.sh
 bash tests/github-liveness.sh
 bash tests/github-drain.sh
