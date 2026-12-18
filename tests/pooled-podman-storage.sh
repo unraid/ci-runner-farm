@@ -36,6 +36,7 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
   controller_owner=ci-runner-farm/controller
   controller_bind="$CACHE_ROOT"
   foreign_mount=''
+  docker_host_inventory=available
   extra_mount=''
   child_mount=''
   host_mount=''
@@ -68,6 +69,18 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
     shift 3
     "$@"
   }
+  chroot() {
+    [ "$1 $2 $3 $4" = '/proc/1/root /usr/bin/realpath -m --' ] || return 1
+    [ "$docker_host_inventory" = available ] || return 1
+    shift 4
+    for bind; do
+      if [ "$bind" = /unseen-docker-source ]; then
+        printf '%s\n' "$slot/podman-root"
+      else
+        realpath -m -- "$bind"
+      fi
+    done
+  }
   findmnt() {
     case "$*" in
       '-rn -o TARGET') printf '%s\n' / "$child_mount" ;;
@@ -87,6 +100,11 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
   [ ! -e "$retired" ] || fail 'controller cache bind blocked retirement'
   foreign_mount="$CACHE_ROOT"
   if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a different container with the same cache bind'; fi
+  foreign_mount=/unseen-docker-source
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a Docker bind through a host-only symlink'; fi
+  docker_host_inventory=unavailable
+  if github_pooled_slot_unreferenced "$slot"; then fail 'allowed cleanup without host paths'; fi
+  docker_host_inventory=available
   foreign_mount=/
   if github_fresh_work_dir ci-runner-1; then fail 'ignored a container bound to the host root'; fi
   mkdir -p "$retired"

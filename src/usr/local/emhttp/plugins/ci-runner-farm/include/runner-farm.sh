@@ -5570,7 +5570,7 @@ crf_native_host_mount_references() {
 crf_docker_storage_references() {
   local ids id refs mounts daemon canonical excluded="${1:-}"
   local controller="${CRF_CONTROLLER_CONTAINER_ID:-}" controller_refs=""
-  local -a containers=()
+  local -a containers=() paths=() resolved=()
   ids="$(docker ps -aq --no-trunc)" || return 1
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -5593,11 +5593,27 @@ crf_docker_storage_references() {
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     case "$id" in /*) ;; *) return 1 ;; esac
-    canonical="$(realpath -m -- "$id")" || return 1
-    printf 'consumer|%s\n' "$canonical"
+    paths+=("$id")
   done <<< "$refs
 $controller_refs
 $daemon"
+  if [ -n "${CRF_BOUND_CACHE_ROOT:-}" ]; then
+    # Docker reports the requested bind source, which may be a symlink visible
+    # only on the host. Resolve sources relative to the host's root.
+    canonical="$(timeout -k 2 10 chroot /proc/1/root /usr/bin/realpath -m -- "${paths[@]}")" || return 1
+  else
+    canonical="$(realpath -m -- "${paths[@]}")" || return 1
+  fi
+  mapfile -t resolved <<< "$canonical"
+  [ "${#resolved[@]}" -eq "${#paths[@]}" ] || return 1
+  for id in "${resolved[@]}"; do
+    case "$id" in /*) printf 'consumer|%s\n' "$id" ;; *) return 1 ;; esac
+  done
+  # Preserve the literal controller destinations as well. A destination is
+  # inside the workload and can shadow a cache child at that path.
+  while IFS= read -r id; do
+    [ -z "$id" ] || printf 'consumer|%s\n' "$id"
+  done <<< "$controller_refs"
   while IFS= read -r id; do
     [ -n "$id" ] || continue
     case "$id" in /*) ;; *) return 1 ;; esac
