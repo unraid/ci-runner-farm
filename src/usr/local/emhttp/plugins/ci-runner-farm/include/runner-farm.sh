@@ -5514,8 +5514,9 @@ crf_controller_mount_references() {
 # namespace. Keep host-only mounts and resolve bind aliases of the cache store
 # using filesystem identity and the root within the filesystem.
 crf_native_host_mount_references() {
-  local root="$1" table target device fsroot extra cache_target='' cache_device='' cache_fsroot='' relative
-  local -a devices=() targets=() fsroots=()
+  local root="$1" table target device fsroot extra cache_target='' relative backing_target backing_path
+  local i j cache_index='' anchor_count=0
+  local -a devices=() targets=() fsroots=() nested=()
   table="$(findmnt -N 1 -rn -o TARGET,MAJ:MIN,FSROOT)" || return 1
   while IFS=' ' read -r target device fsroot extra; do
     [[ "$device" =~ ^[0-9]+:[0-9]+$ && -z "$extra" ]] || return 1
@@ -5523,37 +5524,45 @@ crf_native_host_mount_references() {
     printf -v fsroot '%b' "$fsroot"
     [[ "$target" = /* && "$fsroot" = /* && "$target$fsroot" != *$'\n'* ]] || return 1
     printf 'mount|%s\n' "$target"
+    i="${#targets[@]}"
     targets+=("$target")
     devices+=("$device")
     fsroots+=("$fsroot")
     case "$root" in
       "$target"|"${target%/}/"*)
-        if [ "${#target}" -ge "${#cache_target}" ]; then
-          cache_target="$target" cache_device="$device" cache_fsroot="$fsroot"
+        if [ "${#target}" -gt "${#cache_target}" ]; then
+          cache_target="$target" cache_index="$i" anchor_count=1
+        elif [ "$target" = "$cache_target" ]; then
+          anchor_count=$((anchor_count+1))
         fi ;;
     esac
+    case "$target" in
+      "$root"/*) nested+=("$i") ;;
+    esac
   done <<< "$table"
-  [ -n "$cache_target" ] || return 1
-  relative="${root#"${cache_target%/}"}"
-  cache_fsroot="${cache_fsroot%/}$relative"
-  cache_fsroot="${cache_fsroot:-/}"
-  local i anchor_count=0
-  for i in "${!devices[@]}"; do
-    target="${targets[i]}"
-    if [ "$target" = "$cache_target" ]; then
-      anchor_count=$((anchor_count+1))
-      continue
+  [ "$anchor_count" -eq 1 ] || return 1
+  # A workspace parent can be a mount on a separate filesystem. Project
+  # aliases into it too, using its own device and filesystem-relative root.
+  for i in "$cache_index" "${nested[@]}"; do
+    backing_target="${targets[i]}"
+    backing_path="${fsroots[i]}"
+    if [ "$i" = "$cache_index" ]; then
+      relative="${root#"${cache_target%/}"}"
+      backing_target="$root"
+      backing_path="${backing_path%/}$relative"
     fi
-    [ "${devices[i]}" = "$cache_device" ] || continue
-    fsroot="${fsroots[i]}"
-    case "$cache_fsroot" in
-      "$fsroot"|"${fsroot%/}/"*) printf 'consumer|%s\n' "$root"; continue ;;
-    esac
-    case "$fsroot" in
-      "${cache_fsroot%/}/"*) printf 'consumer|%s%s\n' "$root" "${fsroot#"${cache_fsroot%/}"}" ;;
-    esac
+    backing_path="${backing_path:-/}"
+    for j in "${!devices[@]}"; do
+      [ "$i" != "$j" ] && [ "${devices[i]}" = "${devices[j]}" ] || continue
+      fsroot="${fsroots[j]}"
+      case "$backing_path" in
+        "$fsroot"|"${fsroot%/}/"*) printf 'consumer|%s\n' "$backing_target"; continue ;;
+      esac
+      case "$fsroot" in
+        "${backing_path%/}/"*) printf 'consumer|%s%s\n' "$backing_target" "${fsroot#"${backing_path%/}"}" ;;
+      esac
+    done
   done
-  [ "$anchor_count" -eq 1 ]
 }
 
 # Inventory slot Docker stores without changing them. This is only a snapshot:

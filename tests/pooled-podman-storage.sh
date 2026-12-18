@@ -40,6 +40,7 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
   child_mount=''
   host_mount=''
   host_alias=''
+  host_alias_device=1:11
   host_mount_table=available
   docker() {
     case "$1 ${2:-}" in
@@ -74,7 +75,7 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
         [ "$host_mount_table" = available ] || return 1
         printf '/ 1:10 /\n%s 1:11 /subvolume\n' "$tmp"
         if [ -n "$host_mount" ]; then printf '%s 1:12 /\n' "$host_mount"; fi
-        if [ -n "$host_alias" ]; then printf '/manual\\x20reader 1:11 %s\n' "$host_alias"; fi
+        if [ -n "$host_alias" ]; then printf '/manual\\x20reader %s %s\n' "$host_alias_device" "$host_alias"; fi
         ;;
       *) return 1 ;;
     esac
@@ -115,6 +116,13 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
   [ -d "$retired" ] || fail 'retired a store with a host-only bind alias'
   host_alias=/subvolume
   if github_pooled_slot_unreferenced "$slot"; then fail 'ignored an alias of the backing filesystem'; fi
+  host_mount="$CACHE_ROOT/work"
+  host_alias_device=1:12
+  host_alias=/ci-runner-11
+  github_pooled_slot_unreferenced "$slot" || fail 'sibling alias in a separate filesystem blocked workspace'
+  host_alias=/ci-runner-1/podman-root
+  if github_fresh_work_dir ci-runner-1; then fail 'ignored a slot alias in a separate filesystem'; fi
+  host_mount=''
   host_alias=''
   host_mount_table=unavailable
   if github_pooled_slot_unreferenced "$slot"; then fail 'allowed cleanup with no host mount table'; fi
