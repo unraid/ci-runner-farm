@@ -11,6 +11,146 @@ mkdir -p "$CRF_CFGDIR" "$CRF_RUNDIR"
 # shellcheck source=/dev/null
 source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
 fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
+# The native controller uses its real reference inventory for each storage
+# consumer. Docker and the mount table are the only fixtures in this case.
+(
+  CACHE_ROOT="$tmp/native-cache"
+  CRF_BOUND_CACHE_ROOT="$CACHE_ROOT"
+  CRF_CONTROLLER_CONTAINER_ID="$(printf 'a%.0s' {1..64})"
+  other="$(printf 'b%.0s' {1..64})"
+  CI_PROVIDER=github
+  GH_SCOPE=org
+  RUNNER_MODE=single
+  RUNNER_COUNT=1
+  AUTOSCALE=false
+  PODMAN_POOL_STORAGE=true
+  RETIRED_STORE_CLEANUP=true
+  slot="$CACHE_ROOT/work/ci-runner-1"
+  validation="$CACHE_ROOT/work/$NAME_PREFIX-validate-012345abcdef"
+  retired="$CACHE_ROOT/docker/ci-runner-2"
+  mkdir -p "$slot/podman-root" "$validation/podman-root" "$validation/workspace" "$retired"
+  touch -d '3 hours ago' "$retired"
+  crf_safe_cache_root() { printf '%s\n' "$CACHE_ROOT"; }
+  layer_integrity_reap_evicted() { :; }
+  github_work_trash_sweep_async() { :; }
+  controller_owner=ci-runner-farm/controller
+  controller_bind="$CACHE_ROOT"
+  foreign_mount=''
+  docker_host_inventory=available
+  extra_mount=''
+  child_mount=''
+  host_mount=''
+  host_alias=''
+  host_alias_device=1:11
+  host_mount_table=available
+  docker() {
+    case "$1 ${2:-}" in
+      'container inspect') echo 'Error: No such container' >&2; return 1 ;;
+      'ps -aq')
+        printf '%s\n' "$CRF_CONTROLLER_CONTAINER_ID"
+        if [ -n "$foreign_mount" ]; then printf '%s\n' "$other"; fi ;;
+      'inspect --format')
+        case "$4" in
+          "$CRF_CONTROLLER_CONTAINER_ID")
+            case "$3" in
+              *workload.id*) printf '%s|%s\nbind|%s|%s\n' "$4" "$controller_owner" "$CACHE_ROOT" "$controller_bind"
+                if [ -n "$extra_mount" ]; then printf '%s\n' "$extra_mount"; fi ;;
+              *) printf '%s\n' "$CACHE_ROOT" ;;
+            esac ;;
+          "$other")
+            case "$3" in
+              *State.Pid*) printf '%s\n' 2401 ;;
+              *) printf '%s\n' "$foreign_mount" ;;
+            esac ;;
+          *) return 1 ;;
+        esac ;;
+      'info --format') printf '%s\n' /var/lib/docker ;;
+      *) return 1 ;;
+    esac
+  }
+  timeout() {
+    [ "$1 $2 $3" = '-k 2 10' ] || return 1
+    shift 3
+    "$@"
+  }
+  findmnt() {
+    case "$*" in
+      '-rn -o TARGET') printf '%s\n' / "$child_mount" ;;
+      '-N 2401 -rn -o MAJ:MIN,FSROOT')
+        [ "$docker_host_inventory" = available ] || return 1
+        if [ "$foreign_mount" = /unseen-docker-source ]; then
+          printf '1:11 /subvolume/native-cache/work/ci-runner-1/podman-root\n'
+        else
+          printf '1:13 /\n'
+        fi ;;
+      '-N 1 -rn -o TARGET,MAJ:MIN,FSROOT')
+        [ "$host_mount_table" = available ] || return 1
+        printf '/ 1:10 /\n%s 1:11 /subvolume\n' "$tmp"
+        if [ -n "$host_mount" ]; then printf '%s 1:12 /\n' "$host_mount"; fi
+        if [ -n "$host_alias" ]; then printf '/manual\\x20reader %s %s\n' "$host_alias_device" "$host_alias"; fi
+        ;;
+      *) return 1 ;;
+    esac
+  }
+  test -n "$(github_fresh_work_dir ci-runner-1)" || fail 'controller cache bind blocked slot recycling'
+  github_cleanup_validation_storage "${validation##*/}" "$validation/workspace" || fail 'controller cache bind blocked validation cleanup'
+  [ ! -e "$validation" ] || fail 'controller validation stores leaked'
+  crf_retired_slot_cleanup || fail 'controller retired-slot cleanup failed'
+  [ ! -e "$retired" ] || fail 'controller cache bind blocked retirement'
+  foreign_mount="$CACHE_ROOT"
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a different container with the same cache bind'; fi
+  foreign_mount=/unseen-docker-source
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a Docker bind through a host-only symlink'; fi
+  docker_host_inventory=unavailable
+  if github_pooled_slot_unreferenced "$slot"; then fail 'allowed cleanup without host paths'; fi
+  docker_host_inventory=available
+  foreign_mount=/
+  if github_fresh_work_dir ci-runner-1; then fail 'ignored a container bound to the host root'; fi
+  mkdir -p "$retired"
+  touch -d '3 hours ago' "$retired"
+  touch -d '20 minutes ago' "$CRF_RUNDIR/retired-cleanup.last"
+  crf_retired_slot_cleanup
+  [ -d "$retired" ] || fail 'retired a store under a consumer bound to the host root'
+  foreign_mount=''
+  extra_mount="bind|$slot/podman-root|/other"
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored the second controller storage source'; fi
+  extra_mount="bind|/foreign|$slot"
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a target shadowing slot storage'; fi
+  extra_mount=''
+  child_mount="$slot/podman-root/merged"
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a nested mount'; fi
+  child_mount=''
+  host_mount="$slot/podman-root/merged"
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a host-only nested mount'; fi
+  host_mount=''
+  host_alias="/subvolume/native-cache/work/ci-runner-11"
+  github_pooled_slot_unreferenced "$slot" || fail 'sibling slot bind alias blocked clean workspace'
+  host_alias="/subvolume/native-cache/work/ci-runner-1/podman-root"
+  if github_fresh_work_dir ci-runner-1; then fail 'ignored a host-only slot bind alias'; fi
+  host_alias="/subvolume/native-cache/docker/ci-runner-2"
+  touch -d '20 minutes ago' "$CRF_RUNDIR/retired-cleanup.last"
+  crf_retired_slot_cleanup
+  [ -d "$retired" ] || fail 'retired a store with a host-only bind alias'
+  host_alias=/subvolume
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored an alias of the backing filesystem'; fi
+  host_mount="$CACHE_ROOT/work"
+  host_alias_device=1:12
+  host_alias=/ci-runner-11
+  github_pooled_slot_unreferenced "$slot" || fail 'sibling alias in a separate filesystem blocked workspace'
+  host_alias=/ci-runner-1/podman-root
+  if github_fresh_work_dir ci-runner-1; then fail 'ignored a slot alias in a separate filesystem'; fi
+  host_mount=''
+  host_alias=''
+  host_mount_table=unavailable
+  if github_pooled_slot_unreferenced "$slot"; then fail 'allowed cleanup with no host mount table'; fi
+  host_mount_table=available
+  controller_owner=other/controller
+  if github_pooled_slot_unreferenced "$slot"; then fail 'accepted the wrong controller identity'; fi
+  controller_owner=ci-runner-farm/controller
+  controller_bind=/other
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a bind with the wrong destination'; fi
+)
+
 CACHE_ROOT="$tmp/cache"; ACCESS_TOKEN=''; NO_REGISTER=1
 CI_PROVIDER=github; GH_SCOPE=org; GH_OWNER=example; DIND=true; SHARE_DOCKER_SOCK=false
 NETWORK_ISOLATION=off; RUNNER_LABELS=self-hosted; IMAGE_SOURCE=builtin
@@ -279,7 +419,7 @@ SH
         graphroot) export PROBE_GRAPHROOT=/wrong; expected_user=root; expected_step=graphroot_check; expected_store=other ;;
         runner-graphroot) export PROBE_RUNNER_GRAPHROOT=/private/SECRET-CANARY; expected_user=runner; expected_step=graphroot_check; expected_store=other ;;
         info) export PROBE_INFO_EXIT=17; expected_user=root; expected_step=info; expected_exit=17 ;;
-        df) export PROBE_DF_EXIT=18; expected_user=root; expected_step=df; expected_exit=18; expected_store=root_store ;;
+        df) export PROBE_DF_EXIT=18; expected_user=root; expected_step='df'; expected_exit=18; expected_store=root_store ;;
         build) export PROBE_BUILD_EXIT=23; expected_user=root; expected_step=build; expected_exit=23; expected_store=root_store ;;
         inspect) export PROBE_INSPECT_EXIT=19; expected_user=root; expected_step=inspect; expected_exit=19; expected_store=root_store ;;
       esac

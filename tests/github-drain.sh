@@ -42,19 +42,6 @@ if [ "$1" = ps ]; then
   if [ ! -e "$TEST_ROOT/removed" ]; then printf '%s|%s\n' "$TEST_CONTAINER" "$TEST_SLOT"; fi
   exit 0
 fi
-if [ "$1" = inspect ] && [ "$4" = "$TEST_CONTROLLER" ]; then
-  case "$3" in
-    *workload.id*) printf '%s|ci-runner-farm/controller\n' "$TEST_CONTROLLER" ;;
-    *Mounts*)
-      root=$(realpath "$TEST_ROOT")
-      printf '%s|%s\n' "$root" "$root"
-      if [ -e "$TEST_ROOT/extra-mount" ]; then printf '%s/docker/%s|/overlay\n' "$root" "$TEST_SLOT"; fi
-      if [ -e "$TEST_ROOT/shadowed-mount" ]; then printf '/unrelated-source|%s/docker\n' "$root"; fi
-      ;;
-    *) exit 1 ;;
-  esac
-  exit 0
-fi
 if [ "$1" = inspect ] && { [ "$4" = ci-runner-mirror ] || [ "$4" = "$TEST_MIRROR" ]; }; then
   case "$3" in
     *cache-root*)
@@ -106,11 +93,11 @@ provider_stop_owned_runner() {
 }
 crf_safe_cache_root() { realpath "$work"; }
 crf_docker_storage_references() {
-  if [ -n "${CRF_CONTROLLER_CONTAINER_ID:-}" ] && [ "${1:-}" != "$TEST_CONTROLLER" ]; then
-    printf 'consumer|%s\n' "$(realpath "$work")"
-  fi
-  if [ -e "$work/referenced" ]; then
+  if [ -e "$work/referenced" ] || [ -e "$work/extra-mount" ]; then
     printf 'consumer|%s/docker/%s\n' "$(realpath "$work")" "$TEST_SLOT"
+  fi
+  if [ -e "$work/shadowed-mount" ]; then
+    printf 'consumer|%s/docker\n' "$(realpath "$work")"
   fi
   if [ -e "$work/trash-referenced" ]; then
     printf 'consumer|%s/work/.trash/retired/podman-root\n' "$(realpath "$work")"
