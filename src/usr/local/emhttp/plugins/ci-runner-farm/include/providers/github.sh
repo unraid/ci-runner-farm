@@ -367,13 +367,17 @@ github_runner_pid_pressure() {
   [ "$((current * 100))" -ge "$((limit * LIFECYCLE_PID_PRESSURE_PERCENT))" ]
 }
 
+github_container_state() {
+  docker inspect -f '{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}' "$1" 2>/dev/null
+}
+
 # Only a positively exited Docker owner may be recycled by the legacy watchdog.
 # A missing Worker or an old completion log cannot close GitHub job admission.
 # Job-boundary hooks own cleanup while a runner is live. Shared pools use their
 # fenced withdrawal protocol instead of this legacy watchdog.
 github_runner_exited() {
   local state
-  state="$(docker inspect -f '{{.State.Status}}|{{.State.Running}}|{{.State.Paused}}|{{.State.Restarting}}|{{.State.Pid}}' "$1" 2>/dev/null)" || return 1
+  state="$(github_container_state "$1")" || return 1
   [ "$state" = 'exited|false|false|false|0' ]
 }
 
@@ -777,9 +781,10 @@ github_plan_assignments() {
     [ -n "$repo" ] || continue
     if [ "${repo_demand[$repo]}" -gt 0 ]; then
       repo_demand[$repo]=$((repo_demand[$repo] - 1))
+      repo_idle[$slot]=reserved
       continue
     fi
-    repo_surplus[$slot]=1
+    repo_idle[$slot]=surplus
     [ -n "$first" ] || first="$slot"
     if [ -z "$repo_donor" ] && [[ "$slot" > "$previous" ]]; then repo_donor="$slot"; fi
   done
@@ -1987,12 +1992,23 @@ github_remove_runner() {
       fi
       [ "$(github_drain_registration "$base" "$rname")" = absent ] || return 1
     fi
-    github_runner_exited "$id" || github_listener_idle "$id" || return 1
+    local state
+    state="$(github_container_state "$id")" || return 1
+    case "$state" in
+      'dead|false|false|false|0')
+        # A previous removal failed after withdrawal. There is nothing to stop.
+        [ "$withdraw_repo" = recover ] || return 1
+        provider_remove_container "$c" || return 1 ;;
+      'exited|false|false|false|0') provider_remove_container "$c" || return 1 ;;
+      *)
+        [[ "$state" =~ ^running\|true\|false\|false\|[1-9][0-9]*$ ]] && github_listener_idle "$id" || return 1
+        provider_stop_remove_container "$c" || return 1 ;;
+    esac
     withdrawn=true
   else
     rname="$(github_runner_registration_name "$c")"
+    provider_stop_remove_container "$c" || return 1
   fi
-  provider_stop_remove_container "$c" || return 1
   rm -f "$marker"
   crf_timing_mark rm
   if [ "$withdrawn" = false ]; then

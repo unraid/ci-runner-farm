@@ -997,17 +997,29 @@ autoscale_floor() { local f="$AUTOSCALE_MIN"; [ "$f" -gt "$AUTOSCALE_MAX" ] && f
 scale_down_idle() {
   local want="$1" removed=0 c floor provider failed=0 names snapshot id role index gen count
   local withdraw_repo=false
+  local -a candidates=() reserved=()
   github_multi_repo_autoscale && withdraw_repo=true
   floor="$(autoscale_floor)"
   names="$(managed_names)" || return 1
+  # Keep reservations during ordinary shrink. When enforcing a lower ceiling,
+  # try reserved idle slots only after exhausting the surplus.
   for c in $(printf '%s\n' "$names" | sort -rV); do
+    if [ "${repo_plan:-false}" != true ]; then
+      candidates+=("$c")
+    else
+      case "${repo_idle[$c]:-}" in
+        surplus) candidates+=("$c") ;;
+        reserved) [ "${2:-}" != ceiling ] || reserved+=("$c") ;;
+      esac
+    fi
+  done
+  for c in "${candidates[@]}" "${reserved[@]}"; do
     [ "$removed" -ge "$want" ] && break
     count="$(current_count)" || return 1
     [ "$count" -le "$floor" ] && break
     snapshot="$(managed_runner_snapshot "$c")" || return 1
     IFS='|' read -r id provider role index gen <<< "$snapshot"
     controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
-    if [ "${repo_plan:-false}" = true ] && [ -z "${repo_surplus[$c]:-}" ]; then continue; fi
     if "${provider}_scale_down_eligible" "$c"; then
       log "autoscale: removing idle $c"
       if remove_runner "$c" true "$id" "$provider"; then
@@ -1594,7 +1606,7 @@ autoscale_tick_steps() {
     *[!0-9:]*) err "autoscale: provider returned invalid fleet counts"; return 1 ;;
   esac
   local -a repo_targets=()
-  local -A repo_surplus=()
+  local -A repo_idle=()
   local repo_donor="" repo_plan=false
   if github_multi_repo_autoscale; then
     # The UI cache counts runs. Never use it to place or size job-driven growth.
@@ -1634,7 +1646,7 @@ autoscale_tick_steps() {
   if [ "$repo_plan" = true ] && [ "$cur" -gt "$AUTOSCALE_MAX" ]; then
     local excess=$((cur - AUTOSCALE_MAX))
     [ "$excess" -le "$AUTOSCALE_STEP" ] || excess="$AUTOSCALE_STEP"
-    scale_down_idle "$excess" || return 1
+    scale_down_idle "$excess" ceiling || return 1
     echo 0 > "$statef"
   elif [ "$unmet" -gt 0 ] || { [ "$idle" -lt "$AUTOSCALE_MIN_IDLE" ] && [ "$cur" -lt "$AUTOSCALE_MAX" ]; }; then
     target=$(( cur + AUTOSCALE_STEP )); [ "$target" -gt "$AUTOSCALE_MAX" ] && target=$AUTOSCALE_MAX

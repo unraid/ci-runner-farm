@@ -50,6 +50,7 @@ docker() {
   case "$1" in
     ps) managed_names ;;
     top)
+      [ "$race" != dead ] || return 1
       printf 'PID COMMAND\n10 Runner.Listener\n'
       if [ "$race" = worker ] && [ -f "$tmp/deleted" ]; then echo '12 Runner.Worker'; fi ;;
     inspect)
@@ -59,10 +60,15 @@ docker() {
         '{{.Name}}') echo "/ci-runner-$idx" ;;
         *Config.Env*) printf 'RUNNER_SCOPE=repo\nREPO_URL=https://github.com/owner/%s\n' "${repos[idx]}" ;;
         *Config.Labels*) echo "mock-ci-runner-$idx" ;;
+        *State.Status*State.Running*)
+          if [ "$race" = dead ]; then echo "dead|false|false|false|0"
+          else echo "running|true|false|false|123"; fi ;;
         *) echo running ;;
       esac ;;
     stop) echo "stop $2 $3 $4" >> "$tmp/actions" ;;
-    rm) sed "/^ci-runner-$idx$/d" "$tmp/names" > "$tmp/next"; mv "$tmp/next" "$tmp/names" ;;
+    rm)
+      [ "$2" = "id-$idx" ] || return 1
+      sed "/^ci-runner-$idx$/d" "$tmp/names" > "$tmp/next"; mv "$tmp/next" "$tmp/names" ;;
     *) return 1 ;;
   esac
 }
@@ -137,6 +143,21 @@ race=none
 check_tick $'stop --timeout 30 id-1\nstart 1 owner/b'
 preserve=false
 
+# A failed removal can leave a dead container after GitHub has withdrawn it.
+# Recovery must remove it by ID without another DELETE or Docker stop.
+race=dead
+echo ci-runner-1 > "$tmp/names"
+touch "$tmp/deleted"
+: > "$tmp/actions"
+echo '/repos/owner/b|mock-ci-runner-1' > "$RUNDIR/github-withdraw.id-1"
+reap_dead_runners
+[ "$(managed_names)" = ci-runner-1 ]
+echo '/repos/owner/a|mock-ci-runner-1' > "$RUNDIR/github-withdraw.id-1"
+reap_dead_runners
+[ ! -s "$tmp/names" ] && [ ! -e "$RUNDIR/github-withdraw.id-1" ] && [ ! -s "$tmp/actions" ] \
+  || { echo "dead withdrawal was not recovered cleanly" >&2; exit 1; }
+race=none
+
 # Backpressure prevents growth, but a surplus idle slot can still move.
 echo ci-runner-1 > "$tmp/names"
 gate=closed run_status=queued
@@ -188,6 +209,17 @@ check_tick $'withdraw\nstop --timeout 30 id-1\nstart 1 owner/b'
 # A confirmed refusal leaves the first candidate intact. Try the next one.
 printf 'ci-runner-1\nci-runner-2\n' > "$tmp/names"
 race=reject_first
+check_tick $'withdraw\nstop --timeout 30 id-1'
+[ "$(managed_names)" = ci-runner-2 ]
+# The ceiling still applies when both idle slots are reserved for queued jobs.
+printf 'ci-runner-1\nci-runner-2\n' > "$tmp/names"
+race=shared fixture_jobs="$matrix"
+check_tick $'withdraw\nstop --timeout 30 id-2'
+[ "$(managed_names)" = ci-runner-1 ]
+# Prefer the surplus slot even if the reserved slot has the higher index.
+echo ci-runner-2 >> "$tmp/names"
+repos[2]=b
+race=none
 check_tick $'withdraw\nstop --timeout 30 id-1'
 [ "$(managed_names)" = ci-runner-2 ]
 GH_SCOPE=org
