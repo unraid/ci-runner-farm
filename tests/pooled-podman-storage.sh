@@ -44,6 +44,8 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
   host_alias_device=1:11
   host_mount_table=available
   netns_mount=''
+  netns_target=/run/docker/netns/f0b406e41731
+  odd_root=''
   docker() {
     case "$1 ${2:-}" in
       'container inspect') echo 'Error: No such container' >&2; return 1 ;;
@@ -85,13 +87,15 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
           printf '1:13 /\n'
         fi
         # A job's nested Docker mounts network namespace files.
-        if [ -n "$netns_mount" ]; then printf '0:4 net:[4026533624]\n'; fi ;;
+        if [ -n "$netns_mount" ]; then printf '0:4 net:[4026533624]\n'; fi
+        if [ -n "$odd_root" ]; then printf '0:4 %s\n' "$odd_root"; fi ;;
       '-N 1 -rn -o TARGET,MAJ:MIN,FSROOT')
         [ "$host_mount_table" = available ] || return 1
         printf '/ 1:10 /\n%s 1:11 /subvolume\n' "$tmp"
         if [ -n "$host_mount" ]; then printf '%s 1:12 /\n' "$host_mount"; fi
         if [ -n "$host_alias" ]; then printf '/manual\\x20reader %s %s\n' "$host_alias_device" "$host_alias"; fi
-        if [ -n "$netns_mount" ]; then printf '/run/docker/netns/f0b406e41731 0:4 net:[4026533625]\n'; fi
+        if [ -n "$netns_mount" ]; then printf '%s 0:4 net:[4026533625]\n' "$netns_target"; fi
+        if [ -n "$odd_root" ]; then printf '/run/odd 0:4 %s\n' "$odd_root"; fi
         ;;
       *) return 1 ;;
     esac
@@ -144,6 +148,17 @@ fail() { printf 'POOLED PODMAN FAIL: %s\n' "$*" >&2; exit 1; }
   github_pooled_slot_unreferenced "$slot" || fail 'a network namespace mount blocked clean slot storage'
   foreign_mount=/unseen-docker-source
   if github_pooled_slot_unreferenced "$slot"; then fail 'a network namespace mount hid a Docker bind alias'; fi
+  foreign_mount=/elsewhere
+  # Only namespace-file roots are skipped; any other root that is not a path
+  # still fails closed, in either table.
+  for odd_root in foo 'anon_inode:[pidfd]'; do
+    if github_pooled_slot_unreferenced "$slot"; then fail "accepted an unexpected mount root: $odd_root"; fi
+  done
+  odd_root=''
+  # A namespace file mounted inside slot storage still holds the slot.
+  netns_target="$slot/podman-root/netns"
+  if github_pooled_slot_unreferenced "$slot"; then fail 'ignored a namespace file mounted in slot storage'; fi
+  netns_target=/run/docker/netns/f0b406e41731
   foreign_mount=''
   netns_mount=''
   host_mount="$CACHE_ROOT/work"
