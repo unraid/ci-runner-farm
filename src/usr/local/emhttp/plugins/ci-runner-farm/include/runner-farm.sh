@@ -133,6 +133,7 @@ AUTOSCALE_MIN_IDLE="2"                # keep at least this many idle (warm) runn
 AUTOSCALE_STEP="2"                    # add/remove this many per adjustment
 AUTOSCALE_INTERVAL="30"              # seconds between checks
 AUTOSCALE_IDLE_GRACE="5"             # consecutive over-idle checks before scaling down (anti-flap)
+REPO_DEMAND_ASSIGNMENT="false"       # true => GitHub repo scope: queued jobs decide which target repo a runner serves
 GROWTH_BACKPRESSURE="false"          # true => autoscale starts above the minimum wait for host CPU/memory headroom
 GROWTH_CPU_CEILING="80"              # withhold growth while host CPU busy percent is above this (1-100)
 GROWTH_MEMORY_RESERVE="8g"           # withhold growth unless MemAvailable >= runner memory limit + this reserve
@@ -198,7 +199,7 @@ RUNNER_CPUS CPU_PINNING CPU_PINNING_WHOLE_CORES RUNNER_MEMORY CACHE_ROOT WORK_TM
 RUN_AS_ROOT REGISTRY_SERVER REGISTRY_USERNAME CACHE_MOUNTS SHARE_DOCKER_SOCK DIND \
 SHARED_IMAGE_CACHE NETWORK_ISOLATION RUNNER_NETWORK RUNNER_DNS ARTIFACT_ENDPOINT MIRROR_PORT AUTOSCALE AUTOSCALE_MIN \
 AUTOSCALE_MAX AUTOSCALE_MIN_IDLE AUTOSCALE_STEP AUTOSCALE_INTERVAL \
-AUTOSCALE_IDLE_GRACE GROWTH_BACKPRESSURE GROWTH_CPU_CEILING GROWTH_MEMORY_RESERVE \
+AUTOSCALE_IDLE_GRACE REPO_DEMAND_ASSIGNMENT GROWTH_BACKPRESSURE GROWTH_CPU_CEILING GROWTH_MEMORY_RESERVE \
 IMAGE_AUTOUPDATE IMAGE_AUTOUPDATE_INTERVAL IMAGE_DRAIN_TIMEOUT \
 DASHBOARD_WIDGET_ENABLE"
 
@@ -229,6 +230,7 @@ load_cfg() {
   STORAGE_START_MIN_BYTES="0"
   STORAGE_START_MIN_INODES="0"
   RUNNER_DNS=""
+  REPO_DEMAND_ASSIGNMENT="false"
   GROWTH_BACKPRESSURE="false"
   CPU_PINNING_WHOLE_CORES="false"
   [ -f "$CFG" ] || return 0
@@ -996,9 +998,24 @@ autoscale_floor() { local f="$AUTOSCALE_MIN"; [ "$f" -gt "$AUTOSCALE_MAX" ] && f
 # floor (MIN clamped to MAX), never busy ones
 scale_down_idle() {
   local want="$1" removed=0 c floor provider failed=0 names snapshot id role index gen count
+  local withdraw_repo=false
+  local -a candidates=() reserved=()
+  github_multi_repo_autoscale && withdraw_repo=true
   floor="$(autoscale_floor)"
   names="$(managed_names)" || return 1
+  # Keep reservations during ordinary shrink. When enforcing a lower ceiling,
+  # try reserved idle slots only after exhausting the surplus.
   for c in $(printf '%s\n' "$names" | sort -rV); do
+    if [ "${repo_plan:-false}" != true ]; then
+      candidates+=("$c")
+    else
+      case "${repo_idle[$c]:-}" in
+        surplus) candidates+=("$c") ;;
+        reserved) [ "${2:-}" != ceiling ] || reserved+=("$c") ;;
+      esac
+    fi
+  done
+  for c in "${candidates[@]}" "${reserved[@]}"; do
     [ "$removed" -ge "$want" ] && break
     count="$(current_count)" || return 1
     [ "$count" -le "$floor" ] && break
@@ -1009,6 +1026,9 @@ scale_down_idle() {
       log "autoscale: removing idle $c"
       if remove_runner "$c" true "$id" "$provider"; then
         removed=$((removed+1))
+      elif [ "$?" = 75 ] && [ "$withdraw_repo" = true ]; then
+        log "autoscale: withdrawal deferred for $c; trying another idle slot"
+        continue
       else
         err "autoscale: failed to remove idle $c; preserving later slots"
         failed=1
@@ -1051,6 +1071,11 @@ reap_dead_runners() {
     snapshot="$(managed_runner_snapshot "$c")" || { failed=1; continue; }
     IFS='|' read -r id provider role index gen <<< "$snapshot"
     controller_slot_needs_retirement "$c" "$id" "$provider" "$index" && continue
+    if [ "$provider" = github ] && [ "$GH_SCOPE" = repo ] && [ -f "$RUNDIR/github-withdraw.$id" ]; then
+      withdraw_repo=recover remove_runner "$c" false "$id" github \
+        || log "autoscale: retaining $c after incomplete withdrawal"
+      continue
+    fi
     st="$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" \
       || { err "autoscale: could not inspect state for owned runner $c"; failed=1; continue; }
     health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id" 2>/dev/null)" \
@@ -1582,11 +1607,22 @@ autoscale_tick_steps() {
   case "$cur:$busy:$idle" in
     *[!0-9:]*) err "autoscale: provider returned invalid fleet counts"; return 1 ;;
   esac
-  qdepth="$(autoscale_queue_depth)"
-  case "$qdepth" in
-    -1|[0-9]|[1-9][0-9]*) ;;
-    *) qdepth=-1 ;;
-  esac
+  local -a repo_targets=()
+  local -A repo_idle=()
+  local repo_donor="" repo_plan=false
+  if github_multi_repo_autoscale; then
+    # The UI cache counts runs. Never use it to place or size job-driven growth.
+    qdepth=-1
+    if github_plan_assignments; then
+      repo_plan=true
+      qdepth=${#repo_targets[@]}
+    else
+      log "autoscale: repository demand unavailable; using idle buffer only"
+    fi
+  else
+    qdepth="$(autoscale_queue_depth)"
+  fi
+  local unmet=${#repo_targets[@]}
   statef="${RUNDIR}/autoscale.state"; over=0
   [ -f "$statef" ] && over=$(cat "$statef" 2>/dev/null || echo 0)
   # over feeds $(( over + 1 )) below, which evaluates whatever the file held; a
@@ -1608,7 +1644,13 @@ autoscale_tick_steps() {
     return 0
   fi
 
-  if [ "$idle" -lt "$AUTOSCALE_MIN_IDLE" ] && [ "$cur" -lt "$AUTOSCALE_MAX" ]; then
+  # A live ceiling reduction takes priority over placing additional jobs.
+  if [ "$repo_plan" = true ] && [ "$cur" -gt "$AUTOSCALE_MAX" ]; then
+    local excess=$((cur - AUTOSCALE_MAX))
+    [ "$excess" -le "$AUTOSCALE_STEP" ] || excess="$AUTOSCALE_STEP"
+    scale_down_idle "$excess" ceiling || return 1
+    echo 0 > "$statef"
+  elif [ "$unmet" -gt 0 ] || { [ "$idle" -lt "$AUTOSCALE_MIN_IDLE" ] && [ "$cur" -lt "$AUTOSCALE_MAX" ]; }; then
     target=$(( cur + AUTOSCALE_STEP )); [ "$target" -gt "$AUTOSCALE_MAX" ] && target=$AUTOSCALE_MAX
     if [ "$qdepth" -gt 0 ]; then
       queue_target=$(( cur + qdepth ))
@@ -1624,8 +1666,10 @@ autoscale_tick_steps() {
     GROWTH_POOL_TARGET[default]="$target"
     if [ "$granted" -gt "$cur" ]; then
       target="$granted"
-      log "autoscale: idle=$idle/$cur queued=$qdepth < buffer $AUTOSCALE_MIN_IDLE -> grow to $target"
+      log "autoscale: idle=$idle/$cur queued=$qdepth buffer $AUTOSCALE_MIN_IDLE -> grow to $target"
       cmd_scale "$target" >/dev/null
+    elif [ "$unmet" -gt 0 ] && [ -n "$repo_donor" ]; then
+      github_reassign_idle "$repo_donor" "${repo_targets[0]}" || err "autoscale: could not reassign $repo_donor"
     fi
     echo 0 > "$statef"
   elif [ "$idle" -gt $(( AUTOSCALE_MIN_IDLE + AUTOSCALE_STEP )) ] && [ "$cur" -gt "$floor" ]; then
@@ -1655,6 +1699,18 @@ autoscale_tick_steps() {
   return "$reconciled"
 }
 
+# Never reuse a previous tick's jobs after a runner could have accepted one.
+# Validate the pre-lock observation against the configuration reloaded under lock.
+autoscale_check() {
+  local -A repo_demand=()
+  local demand_ready=false demand_deadline=$((SECONDS + 60))
+  local demand_repos="$GH_REPOS" demand_labels="$RUNNER_LABELS"
+  if [ "$AUTOSCALE" = true ] && github_multi_repo_autoscale && github_collect_demand; then
+    demand_ready=true
+  fi
+  with_fleet_lock "$1" autoscale_tick
+}
+
 # long-running loop; re-reads config each tick so UI changes apply live
 autoscale_daemon() {
   # Disown any inherited fleet-lock fd. This daemon is nohup'd from cmd_start, which
@@ -1672,7 +1728,7 @@ autoscale_daemon() {
     [ "$AUTOSCALE" = "true" ] || { log "autoscale disabled -> daemon exit"; rm -f "$AUTOSCALE_PID"; growth_state_publish_stopped; break; }
     # Timestamp each tick so autoscale.log lines can be correlated with jobs.
     log "autoscale tick $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    with_fleet_lock try autoscale_tick
+    autoscale_check try
     sleep "${AUTOSCALE_INTERVAL:-30}"
   done
 }
@@ -3924,7 +3980,7 @@ remove_runner() {
   CRF_REMOVE_SLOT="$c"
   CRF_REMOVE_ID="$immutable_id"
   CRF_REMOVE_PROVIDER="$provider"
-  "${provider}_remove_runner" "$c" "$purge" || return 1
+  "${provider}_remove_runner" "$c" "$purge"
 }
 
 # Stop every running GitLab manager concurrently before a full fleet teardown.
@@ -4394,7 +4450,7 @@ cmd_scale() {
     # Slot numbers are identities, not a dense array. Failed replacements and
     # manually removed containers can leave holes, so fill only as many free
     # indices as needed to reach the requested count.
-    local i=1 name all_names
+    local i=1 name all_names placed=0
     while :; do
       current="$(current_count)" \
         || { err "could not recount managed runners while scaling up"; return 1; }
@@ -4403,7 +4459,8 @@ cmd_scale() {
       all_names="$(docker ps -a --format '{{.Names}}')" \
         || { err "could not enumerate Docker containers while selecting a free runner slot"; return 1; }
       if ! grep -qx "$name" <<< "$all_names"; then
-        if ! start_one "$i"; then failed=1; break; fi
+        if ! github_target_repo="${repo_targets[placed]:-}" start_one "$i"; then failed=1; break; fi
+        placed=$((placed + 1))
       fi
       i=$((i+1))
     done
@@ -6269,7 +6326,7 @@ case "${1:-status}" in
     with_fleet_lock wait cmd_prune_retired_docker --dry-run ;;
   autoscale-daemon) autoscale_daemon ;;
   history-daemon) recommendation_history_daemon ;;
-  autoscale-tick)   with_fleet_lock wait autoscale_tick ;;
+  autoscale-tick)   autoscale_check wait ;;
   autoscale-start)  autoscale_start ;;
   autoscale-ensure) autoscale_running || with_fleet_lock wait autoscale_ensure ;;
   autoscale-stop)   autoscale_stop ;;
