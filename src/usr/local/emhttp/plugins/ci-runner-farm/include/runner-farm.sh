@@ -5510,6 +5510,9 @@ crf_controller_mount_references() {
   [ "$found" = true ]
 }
 
+# findmnt reports a bind-mounted namespace file's root as TYPE:[INODE].
+CRF_NSFS_ROOT_RE='^[a-z_]+:\[[0-9]+\]$'
+
 # The native controller shares the host PID namespace but has a private mount
 # namespace. Keep host-only mounts and resolve bind aliases of the cache store
 # using filesystem identity and the root within the filesystem.
@@ -5522,6 +5525,12 @@ crf_native_host_mount_references() {
     [[ "$device" =~ ^[0-9]+:[0-9]+$ && -z "$extra" ]] || return 1
     printf -v target '%b' "$target"
     printf -v fsroot '%b' "$fsroot"
+    # A namespace file (nsfs, such as net:[4026533624]) has no path root and
+    # cannot alias the cache store. Keep its target as a mount.
+    if [[ "$fsroot" =~ $CRF_NSFS_ROOT_RE && "$target" = /* && "$target" != *$'\n'* ]]; then
+      printf 'mount|%s\n' "$target"
+      continue
+    fi
     [[ "$target" = /* && "$fsroot" = /* && "$target$fsroot" != *$'\n'* ]] || return 1
     printf 'mount|%s\n' "$target"
     i="${#targets[@]}"
@@ -5586,6 +5595,8 @@ crf_native_docker_bind_mounts() {
     while IFS=' ' read -r device fsroot extra; do
       [[ "$device" =~ ^[0-9]+:[0-9]+$ && -z "$extra" ]] || return 1
       printf -v fsroot '%b' "$fsroot"
+      # A job's nested Docker or Podman mounts network namespace files here.
+      [[ "$fsroot" =~ $CRF_NSFS_ROOT_RE ]] && continue
       [[ "$fsroot" = /* && "$fsroot" != *$'\n'* ]] || return 1
       printf '%s|%s\n' "$device" "$fsroot"
     done <<< "$table"
