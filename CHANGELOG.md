@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.12.0](https://github.com/unraid/ci-runner-farm/compare/v3.11.1...v3.12.0) (2026-12-22)
+
+
+### Features
+
+* **controller:** check host-provided Docker capacity ([#284](https://github.com/unraid/ci-runner-farm/issues/284)) ([9837bb6](https://github.com/unraid/ci-runner-farm/commit/9837bb6279f5430022a10c2fbf9b7699b29f88a7))
+* **controller:** retire runners above a live autoscale ceiling ([#287](https://github.com/unraid/ci-runner-farm/issues/287)) ([57ca41b](https://github.com/unraid/ci-runner-farm/commit/57ca41ba221984d9a451bccc8f4a9afbb5fdd496))
+* **controller:** run the engine as an Unraid 8 Core plugin controller ([#275](https://github.com/unraid/ci-runner-farm/issues/275)) ([dd4dd1c](https://github.com/unraid/ci-runner-farm/commit/dd4dd1ca7393096fa6dbc91d99736b774e15c708))
+* **controller:** see /dev/kvm and runner CPU time through Docker ([#277](https://github.com/unraid/ci-runner-farm/issues/277)) ([a67d91a](https://github.com/unraid/ci-runner-farm/commit/a67d91af52959491360ab0133a938e527b13c36e))
+* **legacy:** add opt-in graceful stop ([#283](https://github.com/unraid/ci-runner-farm/issues/283)) ([b431388](https://github.com/unraid/ci-runner-farm/commit/b431388267c423cc493e3c9dc30213bbecce85b8))
+
+
+### Bug Fixes
+
+* **controller:** address review follow-ups on the Docker host view ([#278](https://github.com/unraid/ci-runner-farm/issues/278)) ([0193cc7](https://github.com/unraid/ci-runner-farm/commit/0193cc729948a407fef0eeb9e7d3c0b9d587b7a2))
+* **controller:** drain active GitHub jobs before stopping runners ([#281](https://github.com/unraid/ci-runner-farm/issues/281)) ([972009b](https://github.com/unraid/ci-runner-farm/commit/972009ba64fe6046196b7609e4f7415a9aed3674))
+* **controller:** fence runner admission and verify cache ownership ([#282](https://github.com/unraid/ci-runner-farm/issues/282)) ([fd98a55](https://github.com/unraid/ci-runner-farm/commit/fd98a55f4cca0faf082b5c3aee7ad601019f7cc3))
+* **controller:** restore pooled storage cleanup on Unraid 8 ([#288](https://github.com/unraid/ci-runner-farm/issues/288)) ([349ba4f](https://github.com/unraid/ci-runner-farm/commit/349ba4fc0bf0a69e9f50027705f2ef6d28e25297))
+* **controller:** skip namespace files in the Unraid 8 mount check ([#290](https://github.com/unraid/ci-runner-farm/issues/290)) ([8d814cf](https://github.com/unraid/ci-runner-farm/commit/8d814cfad562058d27b1af2f385631a20fc2969a))
+
 ## [3.11.1](https://github.com/unraid/ci-runner-farm/compare/v3.11.0...v3.11.1) (2026-11-25)
 
 
