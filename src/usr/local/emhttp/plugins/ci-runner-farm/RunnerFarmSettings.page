@@ -49,7 +49,7 @@ $defaults = [
   'DASHBOARD_WIDGET_ENABLE'=>'true',
   'AUTOSCALE'=>'false', 'AUTOSCALE_MIN'=>'2', 'AUTOSCALE_MAX'=>'16', 'AUTOSCALE_MIN_IDLE'=>'2',
   'AUTOSCALE_STEP'=>'2', 'AUTOSCALE_INTERVAL'=>'30', 'AUTOSCALE_IDLE_GRACE'=>'5',
-  'GROWTH_BACKPRESSURE'=>'false', 'GROWTH_CPU_CEILING'=>'80', 'GROWTH_MEMORY_RESERVE'=>'8g',
+  'REPO_DEMAND_ASSIGNMENT'=>'false', 'GROWTH_BACKPRESSURE'=>'false', 'GROWTH_CPU_CEILING'=>'80', 'GROWTH_MEMORY_RESERVE'=>'8g',
 ];
 $saved_provider = ($cfg['CI_PROVIDER'] ?? $defaults['CI_PROVIDER']) === 'gitlab' ? 'gitlab' : 'github';
 /* GitHub Packages currently requires a classic PAT. Preselect the least-privilege
@@ -206,7 +206,7 @@ _(Target repos)_:
 : <input type="text" name="GH_REPOS" value="<?=crf_g($cfg,'GH_REPOS','unraid/repo-a unraid/repo-b')?>">
 
 :crf_repos_plug:
-> Space-separated owner/repo list, used when scope is repo. With autoscaling and no named pools, compatible queued jobs guide placement across repositories. Slots otherwise use round-robin placement.
+> Space-separated owner/repo list, used when scope is repo. Runners are spread across these repos round-robin, unless <em>Autoscale: follow repo demand</em> is on.
 :end
 
 _(Runner group)_:
@@ -602,6 +602,16 @@ _(Autoscale: scale-down grace)_:
 > How many consecutive over-idle checks before removing runners. Scale-up is immediate; scale-down waits this long to avoid flapping during brief lulls.
 :end
 
+_(Autoscale: follow repo demand)_:
+: <select name="REPO_DEMAND_ASSIGNMENT">
+  <option value="false" <?=crf_sel($cfg,'REPO_DEMAND_ASSIGNMENT','false','false')?>>off (each runner keeps its repo)</option>
+  <option value="true" <?=crf_sel($cfg,'REPO_DEMAND_ASSIGNMENT','true','false')?>>on (runners go to repos with queued jobs)</option>
+  </select>
+
+:crf_repo_demand_plug:
+> GitHub repository scope with two or more target repos, autoscaling on and no named pools. When on, each check counts the queued jobs of every target repo, starts new runners for the repos that need them, and at the maximum moves one idle runner per check to a repo with waiting jobs. Busy runners are never moved. The token needs Actions read access on every target repo. If the queues cannot be read, that check falls back to the idle buffer and round-robin.
+:end
+
 _(Autoscale: resource backpressure)_:
 : <select name="GROWTH_BACKPRESSURE">
   <option value="false" <?=crf_sel($cfg,'GROWTH_BACKPRESSURE','false','false')?>>off (grow on demand up to the maximum)</option>
@@ -758,7 +768,7 @@ function crfFieldVisible(name,on){
 function crfProviderChange(){
   const sel=document.getElementsByName('CI_PROVIDER')[0], provider=sel&&sel.value==='gitlab'?'gitlab':'github';
   document.querySelectorAll('[data-provider]').forEach(el=>{el.style.display=el.dataset.provider===provider?'':'none';});
-  ['GH_SCOPE','GH_OWNER','GH_REPOS','RUNNER_GROUP','RUNNER_DRAIN_GROUP_ID','GH_APP_ID','GH_APP_INSTALLATION_ID','RUNNER_LABELS','RUN_AS_ROOT','WORK_TMPFS_SIZE','CPU_PINNING','CPU_PINNING_WHOLE_CORES'].forEach(n=>crfFieldVisible(n,provider==='github'));
+  ['GH_SCOPE','GH_OWNER','GH_REPOS','REPO_DEMAND_ASSIGNMENT','RUNNER_GROUP','RUNNER_DRAIN_GROUP_ID','GH_APP_ID','GH_APP_INSTALLATION_ID','RUNNER_LABELS','RUN_AS_ROOT','WORK_TMPFS_SIZE','CPU_PINNING','CPU_PINNING_WHOLE_CORES'].forEach(n=>crfFieldVisible(n,provider==='github'));
   ['GITLAB_URL','GITLAB_RUNNER_IMAGE','GITLAB_PROJECTS','GITLAB_SHUTDOWN_TIMEOUT','GITLAB_ALLOWED_IMAGES','GITLAB_ALLOWED_SERVICES','GITLAB_PULL_POLICY','GITLAB_SHM_SIZE'].forEach(n=>crfFieldVisible(n,provider==='gitlab'));
   const ephemeral=document.getElementsByName('EPHEMERAL')[0], gitlabEphemeral=document.getElementById('crfs-gitlab-ephemeral');
   if(ephemeral)ephemeral.style.display=provider==='github'?'':'none';

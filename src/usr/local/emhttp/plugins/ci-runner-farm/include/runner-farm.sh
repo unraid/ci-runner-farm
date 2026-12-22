@@ -133,6 +133,7 @@ AUTOSCALE_MIN_IDLE="2"                # keep at least this many idle (warm) runn
 AUTOSCALE_STEP="2"                    # add/remove this many per adjustment
 AUTOSCALE_INTERVAL="30"              # seconds between checks
 AUTOSCALE_IDLE_GRACE="5"             # consecutive over-idle checks before scaling down (anti-flap)
+REPO_DEMAND_ASSIGNMENT="false"       # true => GitHub repo scope: queued jobs decide which target repo a runner serves
 GROWTH_BACKPRESSURE="false"          # true => autoscale starts above the minimum wait for host CPU/memory headroom
 GROWTH_CPU_CEILING="80"              # withhold growth while host CPU busy percent is above this (1-100)
 GROWTH_MEMORY_RESERVE="8g"           # withhold growth unless MemAvailable >= runner memory limit + this reserve
@@ -198,7 +199,7 @@ RUNNER_CPUS CPU_PINNING CPU_PINNING_WHOLE_CORES RUNNER_MEMORY CACHE_ROOT WORK_TM
 RUN_AS_ROOT REGISTRY_SERVER REGISTRY_USERNAME CACHE_MOUNTS SHARE_DOCKER_SOCK DIND \
 SHARED_IMAGE_CACHE NETWORK_ISOLATION RUNNER_NETWORK RUNNER_DNS ARTIFACT_ENDPOINT MIRROR_PORT AUTOSCALE AUTOSCALE_MIN \
 AUTOSCALE_MAX AUTOSCALE_MIN_IDLE AUTOSCALE_STEP AUTOSCALE_INTERVAL \
-AUTOSCALE_IDLE_GRACE GROWTH_BACKPRESSURE GROWTH_CPU_CEILING GROWTH_MEMORY_RESERVE \
+AUTOSCALE_IDLE_GRACE REPO_DEMAND_ASSIGNMENT GROWTH_BACKPRESSURE GROWTH_CPU_CEILING GROWTH_MEMORY_RESERVE \
 IMAGE_AUTOUPDATE IMAGE_AUTOUPDATE_INTERVAL IMAGE_DRAIN_TIMEOUT \
 DASHBOARD_WIDGET_ENABLE"
 
@@ -229,6 +230,7 @@ load_cfg() {
   STORAGE_START_MIN_BYTES="0"
   STORAGE_START_MIN_INODES="0"
   RUNNER_DNS=""
+  REPO_DEMAND_ASSIGNMENT="false"
   GROWTH_BACKPRESSURE="false"
   CPU_PINNING_WHOLE_CORES="false"
   [ -f "$CFG" ] || return 0

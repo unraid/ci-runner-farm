@@ -624,8 +624,10 @@ recreated for the new provider.
 The Fleet tab may therefore briefly show both providers during the transition;
 ordinary steady state still has one active provider.
 
-With GitHub repository scope, multiple target repositories and no named pools,
-each autoscale check reads queued jobs in queued and in-progress workflow runs.
+`REPO_DEMAND_ASSIGNMENT="true"` (off by default) lets queued jobs decide which
+repository a runner serves. It applies to GitHub repository scope with multiple
+target repositories, autoscaling on and no named pools. When it is on, each
+autoscale check reads queued jobs in queued and in-progress workflow runs.
 It matches all required labels against the farm's default and configured labels.
 This includes parallel matrix jobs. The Fleet tab still shows workflow run counts.
 

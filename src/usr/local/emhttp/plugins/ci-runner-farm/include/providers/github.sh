@@ -681,7 +681,7 @@ github_autoscale_counts() {
 }
 
 github_multi_repo_autoscale() {
-  [ "$CI_PROVIDER" = github ] && [ "$GH_SCOPE" = repo ] && ! pool_mode_enabled \
+  [ "${REPO_DEMAND_ASSIGNMENT:-false}" = true ] && [ "$CI_PROVIDER" = github ] && [ "$GH_SCOPE" = repo ] && ! pool_mode_enabled \
     && [[ "$GH_REPOS" =~ [^[:space:]]+[[:space:]]+[^[:space:]] ]]
 }
 
@@ -732,7 +732,8 @@ github_collect_demand() {
   [ -n "$ACCESS_TOKEN" ] && gh_rate_allows_background || return 1
   for repo in $GH_REPOS; do
     [[ "$repo" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$ ]] || return 1
-    [ -z "${repo_demand[$repo]:-}" ] || return 1
+    # A repo may be listed more than once to weight round-robin placement.
+    [ -z "${repo_demand[$repo]:-}" ] || continue
     repo_demand[$repo]=0
     for status in queued in_progress; do
       runs="$(github_demand_ids "/repos/$repo/actions/runs?status=$status&per_page=100" workflow_runs)" || return 1

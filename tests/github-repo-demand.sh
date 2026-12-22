@@ -9,6 +9,8 @@ mkdir -p "$CRF_CFGDIR" "$CRF_RUNDIR"
 # shellcheck source=/dev/null
 source src/usr/local/emhttp/plugins/ci-runner-farm/include/runner-farm.sh
 
+[ "$REPO_DEMAND_ASSIGNMENT" = false ] || { echo 'demand assignment is not off by default' >&2; exit 1; }
+REPO_DEMAND_ASSIGNMENT=true
 GH_REPOS='owner/a owner/b'
 ACCESS_TOKEN=test
 AUTOSCALE=true AUTOSCALE_MIN=1 AUTOSCALE_MAX=3 AUTOSCALE_MIN_IDLE=1 AUTOSCALE_STEP=1 AUTOSCALE_IDLE_GRACE=1
@@ -222,6 +224,20 @@ repos[2]=b
 race=none
 check_tick $'withdraw\nstop --timeout 30 id-1'
 [ "$(managed_names)" = ci-runner-2 ]
+# Opted out, the same demand moves nothing and reads no queues.
+printf 'ci-runner-1\n' > "$tmp/names"
+repos=(_ a a b) states=(_ idle idle idle) AUTOSCALE_MAX=1
+fixture_jobs='{"total_count":1,"jobs":[{"id":9,"status":"queued","labels":["build"]}]}'
+REPO_DEMAND_ASSIGNMENT=false
+github_collect_demand_calls=0
+eval "real_$(declare -f github_collect_demand)"
+github_collect_demand() { github_collect_demand_calls=$((github_collect_demand_calls + 1)); real_github_collect_demand; }
+check_tick ''
+[ "$github_collect_demand_calls" = 0 ] || { echo 'opted-out farm read repository demand' >&2; exit 1; }
+# Opted in, a repo listed twice counts its jobs once and still gets a runner.
+REPO_DEMAND_ASSIGNMENT=true GH_REPOS='owner/a owner/b owner/b'
+check_tick $'withdraw\nstop --timeout 30 id-1\nstart 1 owner/b'
+GH_REPOS='owner/a owner/b'
 GH_SCOPE=org
 check_tick ''
 echo "github-repo-demand: PASS"
